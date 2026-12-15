@@ -21,8 +21,8 @@ export async function makeStore() {
     { sql: "INSERT INTO clients (id,key_hash,name,client_user_id,timezone,post_as_name,context_text) VALUES (?,?,?,?,?,?,?)",
       args: ["p001", hashKey(PAT_KEY), "Pat Doe", "U0PATDOE01", "America/New_York", "Pat's Claude", "Keep units separate."] },
     { sql: "INSERT INTO client_channels VALUES (?,?,?)", args: ["p001", "C0PAT0001", "p001-lakeview"] },
-    { sql: "INSERT INTO clients (id,key_hash,name,timezone,post_as_name) VALUES (?,?,?,?,?)",
-      args: ["b001", hashKey(BOB_KEY), "Bob", "UTC", "Bob's Claude"] },
+    { sql: "INSERT INTO clients (id,key_hash,name,client_user_id,timezone,post_as_name) VALUES (?,?,?,?,?,?)",
+      args: ["b001", hashKey(BOB_KEY), "Bob", "U0BOB0001", "UTC", "Bob's Claude"] },
     { sql: "INSERT INTO client_channels VALUES (?,?,?)", args: ["b001", "C0BOB0001", "b001-lakehouse"] },
     { sql: "INSERT INTO client_channels VALUES (?,?,?)", args: ["b001", "C0BOB0002", "b001-cabin"] },
     { sql: "INSERT INTO clients (id,key_hash,name,enabled,timezone,post_as_name) VALUES (?,?,?,0,?,?)",
@@ -39,8 +39,10 @@ export class FakeSlack {
   calls: { method: string; params: Record<string, string> }[] = [];
   downloads: string[] = [];
   handlers: Record<string, Handler> = {
-    "auth.test": () => ({ ok: true, url: "https://example.slack.com/" }),
-    "users.info": (p) => ({ ok: true, user: USERS[p.user!] ?? { id: p.user, name: p.user, profile: {} } }),
+    "auth.test": () => ({ ok: true, url: "https://example.slack.com/", bot_id: "BAPP", user_id: "UBOT" }),
+    "conversations.members": (p) => ({ ok: true, members: p.channel?.startsWith("C0BOB")
+      ? ["U0BOB0001", "USTAFF1", "UBOT"] : ["U0PATDOE01", "USTAFF1", "UBOT", "UGUEST1", "U0001", "U0002", "U0003"] }),
+    "users.info": (p) => ({ ok: true, user: { deleted: false, ...(USERS[p.user!] ?? { id: p.user, name: p.user, profile: {} }) } }),
     "bots.info": (p) => ({ ok: true, bot: { id: p.bot, name: "HelperBot" } }),
   };
   files: Record<string, { body: string; type: string }> = {};

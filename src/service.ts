@@ -1,16 +1,20 @@
+import { fileChannels, fileSlot, fileVisibleInPost, soleShare } from "./file-scope.ts";
 import type { ClientChannel, ClientRecord, PostedKind, Store } from "./db.ts";
 import {
   collectUserIds,
   formatMessage,
   renderSlackText,
-  visibleAttachments,
+  visibleText,
   type RenderContext,
   type SlackMessage,
 } from "./format.ts";
+import { formatOutgoing, MarkdownError } from "./markdown.ts";
+import { outcomeUnknown, performWrite, SCHEDULED_ID } from "./ledger.ts";
 import { buildPermalink, parsePermalink, TS_RE } from "./permalink.ts";
 import type { Directory, Person } from "./people.ts";
-import { SlackError, type SlackApi } from "./slack.ts";
-import { threadVersion, type ThreadCache } from "./threads.ts";
+import { scanChannel, type Scan } from "./scan.ts";
+import { SlackError, type SlackApi, type ScanBudget } from "./slack.ts";
+import type { ThreadCache } from "./threads.ts";
 import { isoInTz, parseTimeInput } from "./time.ts";
 
 /** A request the client is not allowed to make. Shown to Claude as a tool error. */
@@ -26,22 +30,11 @@ export interface Limits {
   searchBudgetMs: number;
   /** Max Slack API calls for one search_messages call. */
   searchMaxCalls: number;
-  /** Max top-level messages a search scans. */
+  /** Max messages including replies a search scans. */
   searchMaxMessages: number;
 }
 
 export const DEFAULT_LIMITS: Limits = { searchBudgetMs: 25_000, searchMaxCalls: 400, searchMaxMessages: 5_000 };
-
-interface Scan {
-  deadline: number;
-  top: SlackMessage[];
-  all: SlackMessage[];
-  threads: number;
-  scanned: number;
-  fromCache: number;
-  skipped: number;
-  cutReasons: string[];
-}
 
 export interface Deps {
   slack: SlackApi;
@@ -62,7 +55,7 @@ export type Content =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
 
-const MAX_TEXT_OUT = 100_000;
+const FILE_UNAVAILABLE = "That file is unavailable in your channel.";
 const MAX_IMAGE_B64 = 5 * 1024 * 1024;
 const MAX_UPLOAD = 10 * 1024 * 1024;
 const FILE_ID_RE = /^F[A-Z0-9]{6,}$/;
@@ -102,7 +95,7 @@ export class ClientService {
     }
     const wanted = name.trim().replace(/^#/, "").toLowerCase();
     const hit = chans.find((c) => c.name.toLowerCase() === wanted);
-    if (!hit) throw new GuardError(`Unknown channel "${name}". Your channels: ${chans.map((c) => c.name).join(", ")}.`);
+    if (!hit) throw new GuardError(`Unknown channel. Your channels: ${chans.map((c) => c.name).join(", ")}.`);
     return hit;
   }
 
@@ -115,7 +108,7 @@ export class ClientService {
 
   private assertTs(ts: string, what = "ts"): string {
     const t = ts.trim();
-    if (!TS_RE.test(t)) throw new GuardError(`Invalid ${what} "${ts}". It looks like 1734260000.123456.`);
+    if (!TS_RE.test(t)) throw new GuardError(`Invalid ${what}. It looks like 1734260000.123456.`);
     return t;
   }
 
@@ -134,30 +127,19 @@ export class ClientService {
     }
   }
 
-  /** Channel ids a file is shared to, from files.info. */
-  static fileChannels(file: any): Set<string> {
-    const ids = new Set<string>();
-    for (const scope of ["public", "private"]) {
-      const shares = file?.shares?.[scope];
-      if (shares && typeof shares === "object") for (const id of Object.keys(shares)) ids.add(id);
-    }
-    for (const k of ["channels", "groups"]) if (Array.isArray(file?.[k])) for (const id of file[k]) ids.add(String(id));
-    return ids;
-  }
-
   /** files.info, but only for files shared to one of this client's channels. */
   async guardedFileInfo(fileId: string): Promise<{ file: any; channel: ClientChannel }> {
-    if (!FILE_ID_RE.test(fileId)) throw new GuardError(`Invalid file id "${fileId}". It looks like F0123ABCD.`);
+    if (!FILE_ID_RE.test(fileId)) throw new GuardError(`Invalid file id. It looks like F0123ABCD.`);
     let file: any;
     try {
       file = (await this.slack.call("files.info", { file: fileId, count: 0 })).file;
     } catch (e) {
-      if (e instanceof SlackError && e.code === "file_not_found") throw new GuardError("That file is not in your channel.");
+      if (e instanceof SlackError && ["file_not_found", "file_deleted", "access_denied", "not_allowed"].includes(e.code)) throw new GuardError(FILE_UNAVAILABLE);
       throw e;
     }
-    const shared = ClientService.fileChannels(file);
+    const shared = fileChannels(file);
     const channel = this.client.channels.find((c) => shared.has(c.id));
-    if (!channel) throw new GuardError("That file is not in your channel, so this connector can't open it.");
+    if (!channel || file?.id !== fileId || file.mode === "tombstone") throw new GuardError(FILE_UNAVAILABLE);
     return { file, channel };
   }
 
@@ -193,24 +175,39 @@ export class ClientService {
   // ---------- rendering ----------
 
   private async renderCtx(channelId: string, msgs: SlackMessage[], deadline?: number): Promise<RenderContext> {
-    const people = await this.deps.directory.many(this.slack, collectUserIds(msgs), deadline);
+    const allowedChannels = this.allowedChannels;
+    const ids = collectUserIds(msgs, allowedChannels);
+    // The bot can see more people than the guest. Never enrich an unverified reference.
+    const members = ids.size
+      ? await this.deps.directory.channelMemberIds(this.slack, channelId, deadline).catch(() => new Set<string>())
+      : new Set<string>();
+    const profiles = await this.deps.directory.many(this.slack, [...ids].filter((id) => members.has(id)), deadline);
+    const people = [...profiles].filter(([, p]) => !p.deleted && !p.unknown);
     const botNames = new Map<string, string>();
     for (const m of msgs) {
       if (m.bot_id && !m.username && !m.bot_profile?.name && !botNames.has(m.bot_id)) {
         botNames.set(m.bot_id, await this.deps.directory.botName(this.slack, m.bot_id, deadline));
       }
     }
+    // Omit optional links and identity labels on lookup failure, including a spent scan budget.
+    const workspaceUrl = msgs.length ? await this.slack.getWorkspaceUrl().catch(() => "") : "";
+    const connectorBotId = workspaceUrl && msgs.some((m) => m.bot_id)
+      ? await this.slack.getBotId().catch(() => null) : null;
+    const candidates = connectorBotId ? msgs.filter((m) => m.bot_id === connectorBotId).map((m) => m.ts) : [];
+    const ownedMessages = candidates.length
+      ? await this.deps.store.ownedMessageIds(this.client.id, channelId, candidates).catch(() => []) : [];
     return {
-      allowedChannels: this.allowedChannels,
+      allowedChannels,
       tz: this.client.timezone,
-      workspaceUrl: await this.slack.getWorkspaceUrl(),
+      workspaceUrl,
       channelId,
-      userNames: new Map([...people].map(([id, p]) => [id, p.name])),
-      botUsers: new Set([...people].filter(([, p]) => p.isBot).map(([id]) => id)),
+      userNames: new Map(people.map(([id, p]) => [id, p.name])),
+      botUsers: new Set(people.filter(([, p]) => p.isBot).map(([id]) => id)),
       botNames,
       clientUserId: this.client.clientUserId,
-      connectorName: this.client.postAsName,
-      guestUsers: new Set([...people].filter(([, p]) => p.isGuest && !p.isBot).map(([id]) => id)),
+      connectorBotId,
+      ownedMessages: new Set(ownedMessages),
+      guestUsers: new Set(people.filter(([, p]) => p.isGuest && !p.isBot).map(([id]) => id)),
     };
   }
 
@@ -276,131 +273,58 @@ export class ClientService {
     return `${head}${await this.render(ch.id, shown, true)}${next ? `\n\n(more replies: call again with cursor="${next}")` : "\n\n(end of thread)"}`;
   }
 
+  private async findMessage(ch: ClientChannel, ts: string, threadTs?: string | null): Promise<SlackMessage | undefined> {
+    const deadline = Date.now() + 15_000;
+    const range = { channel: ch.id, oldest: ts, latest: ts, inclusive: true };
+    if (!threadTs || threadTs === ts) {
+      const r = await this.slack.call("conversations.history", { ...range, limit: 1 }, { deadline });
+      const hit = (r.messages as SlackMessage[]).find((m) => m.ts === ts);
+      if (hit) return hit;
+    }
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < 10; page++) {
+        const r = await this.slack.call("conversations.replies", {
+          ...range, ts: threadTs ?? ts, limit: 100, cursor,
+        }, { deadline });
+        const hit = (r.messages as SlackMessage[]).find((m) => m.ts === ts);
+        if (hit) return hit;
+        cursor = r.response_metadata?.next_cursor || undefined;
+        if (!cursor && !r.has_more) return undefined;
+        if (!cursor) break;
+      }
+    } catch (e) {
+      if (e instanceof SlackError && ["thread_not_found", "message_not_found"].includes(e.code)) return undefined;
+      throw e;
+    }
+    throw new GuardError("The thread lookup was incomplete. Use read_thread with its continuation cursor.");
+  }
+
   async getMessage(a: { permalink: string }) {
     const p = parsePermalink(a.permalink);
     if (!p) throw new GuardError("That doesn't look like a Slack message link.");
     const ch = this.assertChannelId(p.channelId);
-    let msg: SlackMessage | undefined;
-    if (p.threadTs && p.threadTs !== p.ts) {
-      const r = await this.slack.call("conversations.replies", {
-        channel: ch.id, ts: p.threadTs, oldest: p.ts, latest: p.ts, inclusive: true, limit: 10,
-      });
-      msg = (r.messages as SlackMessage[]).find((m) => m.ts === p.ts);
-    } else {
-      const r = await this.slack.call("conversations.history", {
-        channel: ch.id, oldest: p.ts, latest: p.ts, inclusive: true, limit: 1,
-      });
-      msg = (r.messages as SlackMessage[]).find((m) => m.ts === p.ts);
-      if (!msg) {
-        // A reply linked without ?thread_ts=
-        try {
-          const rr = await this.slack.call("conversations.replies", { channel: ch.id, ts: p.ts, limit: 200 });
-          msg = (rr.messages as SlackMessage[]).find((m) => m.ts === p.ts);
-        } catch {
-          /* fall through */
-        }
-      }
-    }
+    const msg = await this.findMessage(ch, p.ts, p.threadTs);
     if (!msg) throw new GuardError("No message at that link in your channel (it may have been deleted).");
     return this.channelHeader(ch) + (await this.render(ch.id, [msg]));
   }
 
-  /**
-   * Reads one of the client's channels from `oldest` on: top-level messages plus thread replies
-   * (from the cache where a thread hasn't changed), within the time and call budget.
-   */
-  private async scanChannel(ch: ClientChannel, oldest: number, parentsOldest = oldest): Promise<Scan> {
-    const deadline = Date.now() + this.limits.searchBudgetMs;
-    const callsAtStart = this.slack.calls;
-    const outOfBudget = () =>
-      Date.now() > deadline || this.slack.calls - callsAtStart >= this.limits.searchMaxCalls;
-    const cutReasons: string[] = [];
-    // 1. top-level messages in the window
-    const top: SlackMessage[] = [];
-    let cursor: string | undefined;
-    do {
-      if (outOfBudget()) {
-        cutReasons.push("ran out of time while reading channel history");
-        break;
-      }
-      let r: any;
-      try {
-        r = await this.slack.call(
-          "conversations.history",
-          { channel: ch.id, oldest: parentsOldest, limit: 200, cursor },
-          { deadline },
-        );
-      } catch (e) {
-        if (e instanceof SlackError && e.code === "ratelimited") {
-          cutReasons.push("Slack rate limit while reading channel history");
-          break;
-        }
-        throw e;
-      }
-      top.push(...(r.messages as SlackMessage[]).filter((m) => !m.thread_ts || m.thread_ts === m.ts));
-      cursor = r.response_metadata?.next_cursor || undefined;
-      if (top.length >= this.limits.searchMaxMessages) {
-        cutReasons.push(`stopped after ${top.length} top-level messages`);
-        break;
-      }
-    } while (cursor);
+  private async withScan(work: (budget: ScanBudget) => Promise<string>): Promise<string> {
+    return this.slack.withBudget(this.limits.searchBudgetMs, this.limits.searchMaxCalls, async (budget) => {
+      const result = await work(budget);
+      return (budget.cut || Date.now() >= budget.deadline) && !result.split("\n\n", 1)[0]!.includes("\nCUT OFF:")
+        ? "CUT OFF: The scan or name lookups reached a time, call or rate limit. Results may be incomplete.\n" + result
+        : result;
+    });
+  }
 
-    // 2. thread replies, newest activity first, from cache where unchanged
-    const threads = top
-      .filter((m) => (m.reply_count ?? 0) > 0 && m.latest_reply && Number(m.latest_reply) >= oldest)
-      .sort((x, y) => Number(y.latest_reply) - Number(x.latest_reply));
-    const replies: SlackMessage[] = [];
-    let scanned = 0;
-    let fromCache = 0;
-    let skipped = 0;
-    for (const t of threads) {
-      const version = threadVersion(t);
-      const cached = this.deps.threads.get(ch.id, t.ts, version);
-      if (cached) {
-        replies.push(...cached);
-        scanned++;
-        fromCache++;
-        continue;
-      }
-      if (outOfBudget()) {
-        cutReasons.push(`searched replies in ${scanned} of ${threads.length} threads (time/API budget reached)`);
-        break;
-      }
-      try {
-        const got = await this.fetchAllReplies(ch.id, t.ts, deadline);
-        if (version) this.deps.threads.set(ch.id, t.ts, version, got);
-        replies.push(...got);
-        scanned++;
-      } catch (e) {
-        if (e instanceof SlackError && e.code === "ratelimited") {
-          cutReasons.push(`searched replies in ${scanned} of ${threads.length} threads (Slack rate limit)`);
-          break;
-        }
-        if (e instanceof SlackError && (e.code === "thread_not_found" || e.code === "message_not_found")) {
-          // The thread was deleted mid-scan: skip it, keep the other results.
-          this.deps.threads.delete(ch.id, t.ts);
-          skipped++;
-          continue;
-        }
-        throw e;
-      }
-    }
-
-    return {
-      deadline,
-      top,
-      all: [...top.filter((m) => Number(m.ts) >= oldest), ...replies.filter((m) => Number(m.ts) >= oldest)],
-      threads: threads.length,
-      scanned,
-      fromCache,
-      skipped,
-      cutReasons,
-    };
+  private scanChannel(ch: ClientChannel, budget: ScanBudget, oldest: number, parentsOldest = oldest, replies = true) {
+    return scanChannel(this.slack, this.deps.threads, ch.id, budget, this.limits.searchMaxMessages, oldest, parentsOldest, replies);
   }
 
   private scanSummary(scan: Scan, oldest: number): string {
     return (
-      `Searched ${scan.top.length} messages and replies in ${scan.scanned} of ${scan.threads} threads since ` +
+      `Checked ${scan.top.length} top-level messages and finished ${scan.scanned} of ${scan.threads} threads. Results since ` +
       `${isoInTz(oldest, this.client.timezone).slice(0, 10)} (${scan.fromCache} threads from cache` +
       `${scan.skipped ? `, ${scan.skipped} deleted during the scan` : ""}).`
     );
@@ -413,74 +337,65 @@ export class ClientService {
   }
 
   async searchMessages(a: { channel?: string; query: string; since?: string; from?: string }) {
-    const ch = this.resolveChannel(a.channel);
-    const tz = this.client.timezone;
-    const words = a.query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (words.length === 0) throw new GuardError("Give at least one search word.");
-    const fromQ = a.from?.trim().replace(/^@/, "").toLowerCase() || null;
-    const oldest = parseTimeInput(a.since || "90d", tz);
-    const scan = await this.scanChannel(ch, oldest);
-    const { all, deadline } = scan;
+    return this.withScan(async (budget) => {
+      const ch = this.resolveChannel(a.channel);
+      const tz = this.client.timezone;
+      const words = a.query.toLowerCase().split(/\s+/).filter(Boolean);
+      if (words.length === 0) throw new GuardError("Give at least one search word.");
+      const fromQ = a.from?.trim().replace(/^@/, "").toLowerCase() || null;
+      const oldest = parseTimeInput(a.since || "90d", tz);
+      const scan = await this.scanChannel(ch, budget, oldest);
+      const { all } = scan;
 
-    // filter
-    const haystack = (m: SlackMessage, names: Map<string, string>) =>
-      [
-        renderSlackText(m.text ?? "", names),
-        ...visibleAttachments(m, this.allowedChannels).shown.map((x) => `${x.title ?? ""} ${x.text ?? x.fallback ?? ""}`),
-        ...(m.files ?? []).map((f) => `${f.name ?? ""} ${f.title ?? ""}`),
-      ]
-        .join(" ")
-        .toLowerCase();
-    // Cheap pass without names; a message with a mention stays in, since a name could supply a word.
-    const noNames = new Map<string, string>();
-    const candidates = all.filter((m) => /<@[UW]/.test(m.text ?? "") || words.every((w) => haystack(m, noNames).includes(w)));
-    // Names only for candidates, and never past the budget (plus a short grace for this step).
-    const ctx = await this.renderCtx(ch.id, candidates, Math.max(deadline, Date.now() + 3000));
-    const hits = candidates.filter((m) => {
-      const author = (m.username || m.bot_profile?.name || (m.user ? ctx.userNames.get(m.user) : "") || "").toLowerCase();
-      if (fromQ && !author.includes(fromQ)) return false;
-      return words.every((w) => haystack(m, ctx.userNames).includes(w));
+      const allowed = this.allowedChannels;
+      const rawText = (m: SlackMessage) =>
+        [visibleText(m, allowed), ...(m.files ?? []).filter((f) => fileVisibleInPost(f, ch.id)).map((f) => `${f.name ?? ""} ${f.title ?? ""}`)].join(" ");
+      const matches = (input: string, names: Map<string, string>) => {
+        const text = renderSlackText(input, names).toLowerCase();
+        return words.every((w) => text.includes(w));
+      };
+      const noNames = new Map<string, string>();
+      const candidates = all.filter((m) => {
+        const text = rawText(m);
+        return /<@[UW]/.test(text) || matches(text, noNames);
+      });
+      // Names only for candidates, within the same request budget.
+      const ctx = await this.renderCtx(ch.id, candidates, budget.deadline);
+      const hits = candidates.filter((m) => {
+        const author = (m.username || m.bot_profile?.name || (m.user ? ctx.userNames.get(m.user) : "") || "").toLowerCase();
+        if (fromQ && !author.includes(fromQ)) return false;
+        return matches(rawText(m), ctx.userNames);
+      });
+      hits.sort((x, y) => Number(y.ts) - Number(x.ts));
+      const shown = hits.slice(0, 40);
+
+      const summary =
+        `${this.scanSummary(scan, oldest)} ` +
+        `${hits.length} match${hits.length === 1 ? "" : "es"}${hits.length > shown.length ? `, showing the newest ${shown.length}` : ""}.` +
+        ClientService.cutNote(scan);
+      const body = shown.map((m) => formatMessage(m, ctx, {})).join("\n\n");
+      return `${this.channelHeader(ch)}${summary}${body ? `\n\n${body}` : ""}`;
     });
-    hits.sort((x, y) => Number(y.ts) - Number(x.ts));
-    const shown = hits.slice(0, 40);
-
-    const summary =
-      `${this.scanSummary(scan, oldest)} ` +
-      `${hits.length} match${hits.length === 1 ? "" : "es"}${hits.length > shown.length ? `, showing the newest ${shown.length}` : ""}.` +
-      ClientService.cutNote(scan);
-    const body = shown.map((m) => formatMessage(m, ctx, {})).join("\n\n");
-    return `${this.channelHeader(ch)}${summary}${body ? `\n\n${body}` : ""}`;
   }
 
-  private async fetchAllReplies(channelId: string, ts: string, deadline: number): Promise<SlackMessage[]> {
-    const out: SlackMessage[] = [];
-    let cursor: string | undefined;
-    do {
-      const r = await this.slack.call("conversations.replies", { channel: channelId, ts, limit: 200, cursor }, { deadline });
-      out.push(...(r.messages as SlackMessage[]).filter((m) => m.ts !== ts));
-      cursor = r.response_metadata?.next_cursor || undefined;
-    } while (cursor);
-    return out;
+  /** Slack applies the limit to the transformed payload, including any attribution. */
+  checkedMarkdown(text: string): string {
+    const excess = text.length - 12_000;
+    if (excess > 0) {
+      throw new GuardError(`The formatted text exceeds Slack's 12,000-character limit. Shorten it by at least ${excess} character${excess === 1 ? "" : "s"}.`);
+    }
+    return text;
   }
 
-  /**
-   * For Slack's markdown_text (standard Markdown). Defuses Slack control sequences typed by hand
-   * (<!channel>, <@U…>, <#C…>, @here/@channel/@everyone), then turns "@Full Name" for channel
-   * members into real mentions.
-   */
   async toMarkdown(channelId: string, text: string): Promise<string> {
-    const out = defuseSlackControls(text);
-    if (!out.includes("@")) return out;
-    const members = await this.deps.directory.channelMembers(this.slack, channelId);
-    return mentionize(out, members);
+    const members = text.includes("@") ? await this.deps.directory.channelMembers(this.slack, channelId) : [];
+    return this.checkedMarkdown(mentionize(text, members));
   }
 
   /** Escape Slack control characters and turn "@Name" for channel members into real mentions (mrkdwn text). */
   async toSlackText(channelId: string, text: string): Promise<string> {
-    let out = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    if (!out.includes("@")) return out;
-    const members = await this.deps.directory.channelMembers(this.slack, channelId);
-    return mentionize(out, members);
+    const members = text.includes("@") ? await this.deps.directory.channelMembers(this.slack, channelId) : [];
+    return mentionize(text, members, true);
   }
 
   async sendMessage(a: { channel?: string; text: string; thread_ts?: string; also_send_to_channel?: boolean }) {
@@ -491,37 +406,57 @@ export class ClientService {
       const parent = await this.threadParent(ch.id, this.assertTs(a.thread_ts, "thread_ts"));
       threadTs = parent.thread_ts ?? parent.ts;
     }
-    const r = await this.slack.call("chat.postMessage", {
+    const request = {
       channel: ch.id,
       markdown_text: await this.toMarkdown(ch.id, a.text),
       thread_ts: threadTs,
       reply_broadcast: threadTs && a.also_send_to_channel ? true : undefined,
       username: this.client.postAsName,
       icon_url: this.client.postAsIconUrl ?? undefined,
-    });
-    await this.deps.store.recordPosted(this.client.id, ch.id, "message", r.ts);
-    const link = buildPermalink(await this.slack.getWorkspaceUrl(), ch.id, r.ts, threadTs);
-    return `Posted as '${this.client.postAsName}'${threadTs ? " in the thread" : ""}. ts ${r.ts}\n${link}`;
+    };
+    const { receipt: ts, warning } = await performWrite(this.deps.store, {
+      clientId: this.client.id, channelId: ch.id, kind: "message", action: "create", target: null, request,
+    }, async () => (await this.slack.call("chat.postMessage", request)).ts);
+    const posted = `Posted as '${this.client.postAsName}'${threadTs ? " in the thread" : ""}. ts ${ts}${warning}`;
+    try {
+      return posted + "\n" + buildPermalink(await this.slack.getWorkspaceUrl(), ch.id, ts, threadTs);
+    } catch {
+      return posted + "\nPermalink unavailable. Do not resend.";
+    }
   }
 
   async editMessage(a: { ts: string; text: string; channel?: string }) {
     const ts = this.assertTs(a.ts);
     const ch = await this.assertOwnPost("message", ts, a.channel);
     if (!a.text.trim()) throw new GuardError("The new text is empty. Use delete_message to remove a message.");
-    await this.slack.call("chat.update", { channel: ch.id, ts, markdown_text: await this.toMarkdown(ch.id, a.text) });
+    const markdown = await this.toMarkdown(ch.id, a.text);
+    try {
+      await this.slack.call("chat.update", { channel: ch.id, ts, markdown_text: markdown });
+    } catch (e) {
+      if (!outcomeUnknown(e)) throw e;
+      throw new GuardError(`Slack may have edited message ${ts}. Check it before another edit.`);
+    } finally {
+      this.deps.threads.deleteChannel(ch.id);
+    }
     return `Edited message ${ts}.`;
   }
 
   async deleteMessage(a: { ts: string; channel?: string }) {
     const ts = this.assertTs(a.ts);
     const ch = await this.assertOwnPost("message", ts, a.channel);
-    try {
-      await this.slack.call("chat.delete", { channel: ch.id, ts });
-    } catch (e) {
-      if (!(e instanceof SlackError && e.code === "message_not_found")) throw e;
-    }
-    await this.deps.store.forgetPosted(this.client.id, ch.id, "message", ts);
-    return `Deleted message ${ts}.`;
+    const { warning } = await performWrite(this.deps.store, {
+      clientId: this.client.id, channelId: ch.id, kind: "message", action: "remove", target: ts,
+    }, async () => {
+      try {
+        await this.slack.call("chat.delete", { channel: ch.id, ts });
+      } catch (e) {
+        if (!(e instanceof SlackError && e.code === "message_not_found")) throw e;
+      } finally {
+        this.deps.threads.deleteChannel(ch.id);
+      }
+      return ts;
+    });
+    return `Deleted message ${ts}.${warning}`;
   }
 
   // ---------- files ----------
@@ -538,14 +473,15 @@ export class ClientService {
         count: 100,
         page,
       });
-      files.push(...(r.files ?? []));
+      files.push(...(r.files ?? []).filter((f: any) => fileChannels(f).has(ch.id) && f.mode !== "tombstone"));
       if (!r.paging || page >= r.paging.pages) break;
     }
     if (files.length === 0) return "No files found.";
     files.sort((x, y) => Number(y.created) - Number(x.created));
-    const people = await this.deps.directory.many(this.slack, files.map((f) => f.user).filter(Boolean));
+    const members = await this.deps.directory.channelMemberIds(this.slack, ch.id);
+    const people = await this.deps.directory.many(this.slack, files.map((f) => f.user).filter((id) => members.has(id)));
     const lines = files.map((f) => {
-      const who = people.get(f.user)?.name ?? f.user ?? "unknown";
+      const who = people.get(f.user)?.deleted ? "unknown" : people.get(f.user)?.name ?? "unknown";
       return `${isoInTz(f.created, tz)} · ${f.name ?? f.title} (${f.id}) · ${f.filetype ?? f.mimetype} · ${fmtSize(f.size)} · by ${who}\n${f.permalink ?? ""}`;
     });
     return `${this.channelHeader(ch)}${files.length} files:\n\n${lines.join("\n\n")}`;
@@ -565,8 +501,14 @@ export class ClientService {
   }
 
   async readFile(a: { file_id: string }): Promise<Content[]> {
-    const { file: f } = await this.guardedFileInfo(a.file_id.trim());
-    const author = f.user ? (await this.deps.directory.user(this.slack, f.user)).name : "unknown";
+    return fileSlot(() => this.readFileContent(a.file_id.trim()), new GuardError("A file is being processed. Try again shortly."));
+  }
+
+  private async readFileContent(fileId: string): Promise<Content[]> {
+    const { file: f, channel } = await this.guardedFileInfo(fileId);
+    const person = f.user && (await this.deps.directory.channelMemberIds(this.slack, channel.id)).has(f.user)
+      ? await this.deps.directory.user(this.slack, f.user) : null;
+    const author = person && !person.deleted ? person.name : "unknown";
     const meta = this.fileMeta(f, author);
     const url: string | undefined = f.url_private_download ?? f.url_private;
     const mime = String(f.mimetype ?? "");
@@ -585,11 +527,11 @@ export class ClientService {
     if ((mime === "application/pdf" || ft === "pdf") && this.deps.media) {
       const bytes = await this.slack.download(url, 30 * 1024 * 1024);
       const { pages, text } = await this.deps.media.pdfText(bytes);
-      return [{ type: "text", text: `${meta}\npages: ${pages}\n\n${capText(text)}` }];
+      return [{ type: "text", text: `${meta}\npages: ${pages}\n\n${text}` }];
     }
     if (mime.startsWith("text/") || TEXT_TYPES.has(ft) || mime === "application/json" || f.mode === "snippet") {
       const bytes = await this.slack.download(url, 5 * 1024 * 1024);
-      return [{ type: "text", text: `${meta}\n\n${capText(bytes.toString("utf8"))}` }];
+      return [{ type: "text", text: `${meta}\n\n${bytes.toString("utf8")}` }];
     }
     return [{ type: "text", text: `${meta}\n(this file type can't be read here; metadata only)` }];
   }
@@ -618,45 +560,69 @@ export class ClientService {
       const parent = await this.threadParent(ch.id, this.assertTs(a.thread_ts, "thread_ts"));
       threadTs = parent.thread_ts ?? parent.ts;
     }
-    const up = await this.slack.call("files.getUploadURLExternal", { filename, length: bytes.length });
-    await this.slack.uploadBytes(up.upload_url, bytes, filename);
-    const comment = a.comment?.trim() ? `*${this.client.postAsName}:* ${await this.toSlackText(ch.id, a.comment)}` : undefined;
-    await this.slack.call("files.completeUploadExternal", {
-      files: [{ id: up.file_id, title: a.title || filename }],
-      channel_id: ch.id,
-      initial_comment: comment,
-      thread_ts: threadTs,
+    const comment = a.comment?.trim()
+      ? this.checkedMarkdown(`*${this.client.postAsName}:* ${await this.toSlackText(ch.id, a.comment)}`)
+      : undefined;
+    const title = a.title || filename;
+    const { receipt, warning } = await performWrite(this.deps.store, {
+      clientId: this.client.id, channelId: ch.id, kind: "file", action: "create", target: null,
+      request: { filename, title, comment, threadTs }, bytes,
+      stageFile: async () => {
+        const up = await this.slack.call("files.getUploadURLExternal", { filename, length: bytes.length });
+        await this.slack.uploadBytes(up.upload_url, bytes, filename);
+        return up.file_id;
+      },
+    }, async (fileId) => {
+      await this.slack.call("files.completeUploadExternal", {
+        files: [{ id: fileId, title }], channel_id: ch.id, initial_comment: comment, thread_ts: threadTs,
+      });
+      return fileId!;
     });
-    await this.deps.store.recordPosted(this.client.id, ch.id, "file", up.file_id);
-    return `Uploaded ${filename} (${up.file_id}, ${fmtSize(bytes.length)}) to #${ch.name}${threadTs ? " in the thread" : ""}.`;
+    return `Uploaded ${filename} (${receipt}, ${fmtSize(bytes.length)}) to #${ch.name}${threadTs ? " in the thread" : ""}.${warning}`;
   }
 
   async deleteFile(a: { file_id: string }) {
     const id = a.file_id.trim();
-    if (!FILE_ID_RE.test(id)) throw new GuardError(`Invalid file id "${a.file_id}".`);
+    if (!FILE_ID_RE.test(id)) throw new GuardError("Invalid file id.");
     const ch = await this.assertOwnPost("file", id);
-    const gone = (e: unknown) => e instanceof SlackError && (e.code === "file_not_found" || e.code === "file_deleted");
     let file: any;
     try {
-      file = (await this.slack.call("files.info", { file: id, count: 0 })).file;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        file = (await this.slack.call("files.info", { file: id, count: 0 })).file;
+        if (fileChannels(file).size || attempt === 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
     } catch (e) {
-      if (!gone(e)) throw e;
-      await this.deps.store.forgetPosted(this.client.id, ch.id, "file", id);
-      return `File ${id} was already deleted.`;
+      if (e instanceof SlackError && e.code === "file_deleted") {
+        await this.deps.store.forgetPosted(this.client.id, ch.id, "file", id);
+        return "The file was already deleted.";
+      }
+      if (e instanceof SlackError && e.code === "file_not_found") throw new GuardError(FILE_UNAVAILABLE);
+      throw e;
     }
-    // Right after an upload Slack may not list the share yet; ownership is already proven by
-    // posted_items. Refuse only if the file is now shared somewhere but not in this channel.
-    const shared = ClientService.fileChannels(file);
-    if (shared.size > 0 && !shared.has(ch.id)) {
-      throw new GuardError("That file is no longer in your channel, so this connector won't delete it.");
+    const share = file?.id === id && soleShare(file, ch.id);
+    if (!share) throw new GuardError("Cannot verify a single file share in your channel. Nothing was removed.");
+
+    // A reshare can race files.info. Target the specific bot message, never the workspace file.
+    const message = await this.findMessage(ch, share.ts, share.threadTs);
+    const botId = await this.slack.getBotId();
+    const botUser = await this.slack.getBotUserId();
+    const authored = message && (message.bot_id ? message.bot_id === botId : botUser && message.user === botUser);
+    if (!message || !authored || message.files?.length !== 1 || message.files[0]?.id !== id ||
+        !fileVisibleInPost(message.files[0], ch.id) || (file.user && file.user !== botUser)) {
+      throw new GuardError("Cannot verify the connector's original file post. Nothing was removed.");
     }
-    try {
-      await this.slack.call("files.delete", { file: id });
-    } catch (e) {
-      if (!gone(e)) throw e;
-    }
-    await this.deps.store.forgetPosted(this.client.id, ch.id, "file", id);
-    return `Deleted file ${id}.`;
+    const { warning } = await performWrite(this.deps.store, {
+      clientId: this.client.id, channelId: ch.id, kind: "file", action: "remove", target: id,
+    }, async () => {
+      try {
+        await this.slack.call("chat.delete", { channel: ch.id, ts: share.ts });
+      } finally {
+        this.deps.threads.deleteChannel(ch.id);
+      }
+      return id;
+    });
+    return "Removed the file post from this channel. The file may still exist in Slack." + warning;
   }
 
   // ---------- people ----------
@@ -667,8 +633,9 @@ export class ClientService {
     people.sort((x, y) => x.name.localeCompare(y.name));
     const line = (p: Person) => `${p.name}${p.title ? ` — ${p.title}` : ""}`;
     const uid = this.client.clientUserId;
-    const client = people.filter((p) => p.id === uid);
-    const others = people.filter((p) => p.id !== uid);
+    const client = people.filter((p) => p.id === uid && !p.unknown);
+    const unknown = people.filter((p) => p.unknown);
+    const others = people.filter((p) => p.id !== uid && !p.unknown);
     const bots = others.filter((p) => p.isBot);
     const guests = others.filter((p) => !p.isBot && p.isGuest);
     const team = others.filter((p) => !p.isBot && !p.isGuest);
@@ -676,8 +643,8 @@ export class ClientService {
       client.length ? `Client (the person you're assisting): ${client.map(line).join(", ")}` : `Client: ${this.client.name}`,
       `Team (${team.length}):\n${team.map(line).join("\n") || "(none)"}`,
       guests.length ? `Other guests (${guests.length}):\n${guests.map(line).join("\n")}` : "",
-      `Bots and apps (${bots.length}):\n${bots.map(line).join("\n") || "(none)"}` +
-        `\nPosts by '${this.client.postAsName}' come from this connector, on ${this.client.name}'s behalf.`,
+      `Bots and apps (${bots.length}):\n${bots.map(line).join("\n") || "(none)"}`,
+      unknown.length ? `Unknown role (${unknown.length}) — Slack profile unavailable.` : "",
     ].filter(Boolean);
     return `${this.channelHeader(ch)}${people.length} members.\n\n${sections.join("\n\n")}`;
   }
@@ -686,70 +653,48 @@ export class ClientService {
 
   /** Newest activity first: new top-level posts and threads with new replies (even if started long ago). */
   async recentActivity(a: { channel?: string; since?: string }) {
-    const ch = this.resolveChannel(a.channel);
-    const tz = this.client.timezone;
-    const since = parseTimeInput(a.since || "24h", tz);
-    const parentsOldest = Math.min(since, Math.floor(Date.now() / 1000) - 90 * 86400);
-    const deadline = Date.now() + this.limits.searchBudgetMs;
-    const callsAtStart = this.slack.calls;
-    const top: SlackMessage[] = [];
-    let cursor: string | undefined;
-    let cut = false;
-    do {
-      if (
-        Date.now() > deadline ||
-        this.slack.calls - callsAtStart >= this.limits.searchMaxCalls ||
-        top.length >= this.limits.searchMaxMessages
-      ) {
-        cut = true;
-        break;
-      }
-      let r: any;
-      try {
-        r = await this.slack.call(
-          "conversations.history",
-          { channel: ch.id, oldest: parentsOldest, limit: 200, cursor },
-          { deadline },
-        );
-      } catch (e) {
-        if (e instanceof SlackError && e.code === "ratelimited") {
-          cut = true;
-          break;
-        }
-        throw e;
-      }
-      top.push(...(r.messages as SlackMessage[]).filter((m) => !m.thread_ts || m.thread_ts === m.ts));
-      cursor = r.response_metadata?.next_cursor || undefined;
-    } while (cursor);
-    const lastActivity = (m: SlackMessage) => Math.max(Number(m.ts), Number(m.latest_reply ?? 0));
-    const active = top.filter((m) => lastActivity(m) >= since).sort((x, y) => lastActivity(y) - lastActivity(x));
-    const shown = active.slice(0, 50);
-    const head =
-      `${active.length} conversation${active.length === 1 ? "" : "s"} active since ${isoInTz(since, tz)} ` +
-      `(new posts, and threads started in the last 90 days that got new replies; newest activity first` +
-      `${active.length > shown.length ? `; showing ${shown.length}` : ""}). Use read_thread to see the replies.` +
-      (cut ? "\nCUT OFF: stopped reading history early (time, call or rate limit); threads started longer ago may be missing." : "");
-    const ctx = await this.renderCtx(ch.id, shown);
-    return `${this.channelHeader(ch)}${head}${shown.length ? "\n\n" + shown.map((m) => formatMessage(m, ctx)).join("\n\n") : ""}`;
+    return this.withScan(async (budget) => {
+      const ch = this.resolveChannel(a.channel);
+      const tz = this.client.timezone;
+      const since = parseTimeInput(a.since || "24h", tz);
+      const parentsOldest = Math.min(since, Math.floor(Date.now() / 1000) - 90 * 86400);
+      const { top, cutReasons } = await this.scanChannel(ch, budget, since, parentsOldest, false);
+      const cut = cutReasons.length > 0;
+      const lastActivity = (m: SlackMessage) => Math.max(Number(m.ts), Number(m.latest_reply ?? 0));
+      const active = top.filter((m) => lastActivity(m) >= since).sort((x, y) => lastActivity(y) - lastActivity(x));
+      const shown = active.slice(0, 50);
+      const head =
+        `${active.length} conversation${active.length === 1 ? "" : "s"} active since ${isoInTz(since, tz)} ` +
+        `(new posts, and threads started in the last 90 days that got new replies; newest activity first` +
+        `${active.length > shown.length ? `; showing ${shown.length}` : ""}). Use read_thread to see the replies.` +
+        (cut ? "\nCUT OFF: stopped reading history early (time, call or rate limit); threads started longer ago may be missing." : "");
+      const ctx = await this.renderCtx(ch.id, shown, budget.deadline);
+      return `${this.channelHeader(ch)}${head}${shown.length ? "\n\n" + shown.map((m) => formatMessage(m, ctx)).join("\n\n") : ""}`;
+    });
   }
 
   /** Messages and thread replies that @-mention the client. */
   async myMentions(a: { channel?: string; since?: string }) {
-    const uid = this.client.clientUserId;
-    if (!uid) throw new GuardError("This connector doesn't know your Slack user, so it can't find your mentions.");
-    const ch = this.resolveChannel(a.channel);
-    const oldest = parseTimeInput(a.since || "7d", this.client.timezone);
-    const scan = await this.scanChannel(ch, oldest, Math.min(oldest, Math.floor(Date.now() / 1000) - 90 * 86400));
-    const hits = scan.all
-      .filter((m) => (m.text ?? "").includes(`<@${uid}>`) || (m.text ?? "").includes(`<@${uid}|`))
-      .sort((x, y) => Number(y.ts) - Number(x.ts));
-    const shown = hits.slice(0, 40);
-    const ctx = await this.renderCtx(ch.id, shown, Math.max(scan.deadline, Date.now() + 3000));
-    const head =
-      `${hits.length} mention${hits.length === 1 ? "" : "s"} of ${this.client.name} since ${isoInTz(oldest, this.client.timezone)}` +
-      `${hits.length > shown.length ? `, showing the newest ${shown.length}` : ""}. ${this.scanSummary(scan, oldest)}` +
-      ClientService.cutNote(scan);
-    return `${this.channelHeader(ch)}${head}${shown.length ? "\n\n" + shown.map((m) => formatMessage(m, ctx)).join("\n\n") : ""}`;
+    return this.withScan(async (budget) => {
+      const uid = this.client.clientUserId;
+      if (!uid) throw new GuardError("This connector doesn't know your Slack user, so it can't find your mentions.");
+      const ch = this.resolveChannel(a.channel);
+      const oldest = parseTimeInput(a.since || "7d", this.client.timezone);
+      const scan = await this.scanChannel(ch, budget, oldest, Math.min(oldest, Math.floor(Date.now() / 1000) - 90 * 86400));
+      const hits = scan.all
+        .filter((m) => {
+          const text = visibleText(m, this.allowedChannels);
+          return text.includes(`<@${uid}>`) || text.includes(`<@${uid}|`);
+        })
+        .sort((x, y) => Number(y.ts) - Number(x.ts));
+      const shown = hits.slice(0, 40);
+      const ctx = await this.renderCtx(ch.id, shown, budget.deadline);
+      const head =
+        `${hits.length} mention${hits.length === 1 ? "" : "s"} of ${this.client.name} since ${isoInTz(oldest, this.client.timezone)}` +
+        `${hits.length > shown.length ? `, showing the newest ${shown.length}` : ""}. ${this.scanSummary(scan, oldest)}` +
+        ClientService.cutNote(scan);
+      return `${this.channelHeader(ch)}${head}${shown.length ? "\n\n" + shown.map((m) => formatMessage(m, ctx)).join("\n\n") : ""}`;
+    });
   }
 
   // ---------- pins & bookmarks ----------
@@ -757,9 +702,9 @@ export class ClientService {
   async listPins(a: { channel?: string }) {
     const ch = this.resolveChannel(a.channel);
     const r = await this.slack.call("pins.list", { channel: ch.id });
-    const items = ((r.items ?? []) as any[]).filter((i) => !i.channel || i.channel === ch.id);
+    const items = ((r.items ?? []) as any[]).filter((i) => i.channel === ch.id && (!i.message?.channel || i.message.channel === ch.id));
     const msgs = items.filter((i) => i.type === "message" && i.message).map((i) => i.message as SlackMessage);
-    const files = items.filter((i) => i.type === "file" && i.file).map((i) => i.file);
+    const files = items.filter((i) => i.type === "file" && fileVisibleInPost(i.file, ch.id)).map((i) => i.file);
     if (!msgs.length && !files.length) return `${this.channelHeader(ch)}Nothing is pinned.`;
     const parts: string[] = [`${msgs.length + files.length} pinned item${msgs.length + files.length === 1 ? "" : "s"}:`];
     if (msgs.length) parts.push(await this.render(ch.id, msgs));
@@ -770,7 +715,7 @@ export class ClientService {
   async listBookmarks(a: { channel?: string }) {
     const ch = this.resolveChannel(a.channel);
     const r = await this.slack.call("bookmarks.list", { channel_id: ch.id });
-    const marks = ((r.bookmarks ?? []) as any[]).filter((b) => !b.channel_id || b.channel_id === ch.id);
+    const marks = ((r.bookmarks ?? []) as any[]).filter((b) => b.channel_id === ch.id);
     if (!marks.length) return `${this.channelHeader(ch)}No bookmarks.`;
     const lines = marks.map((b) => `${b.emoji ? `${b.emoji} ` : ""}${b.title ?? "(untitled)"}${b.link ? ` — ${b.link}` : ""}`);
     return `${this.channelHeader(ch)}${marks.length} bookmark${marks.length === 1 ? "" : "s"}:\n${lines.join("\n")}`;
@@ -795,30 +740,22 @@ export class ClientService {
     } else {
       throw new GuardError("Give ts or permalink.");
     }
-    // Confirm the message really is in this channel before touching it.
-    let found = false;
-    if (!threadTs || threadTs === ts) {
-      const r = await this.slack.call("conversations.history", { channel: ch.id, oldest: ts, latest: ts, inclusive: true, limit: 1 });
-      found = (r.messages as SlackMessage[]).some((m) => m.ts === ts);
-    }
-    if (!found) {
-      try {
-        const r = await this.slack.call("conversations.replies", { channel: ch.id, ts: threadTs ?? ts, oldest: ts, latest: ts, inclusive: true, limit: 10 });
-        found = (r.messages as SlackMessage[]).some((m) => m.ts === ts);
-      } catch (e) {
-        if (!(e instanceof SlackError && (e.code === "thread_not_found" || e.code === "message_not_found"))) throw e;
-      }
-    }
-    if (!found) throw new GuardError("No message with that ts in your channel.");
+    if (!(await this.findMessage(ch, ts, threadTs))) throw new GuardError("No message with that ts in your channel.");
     return { ch, ts };
   }
 
   async addReaction(a: { channel?: string; ts?: string; permalink?: string; emoji: string }) {
-    const name = emojiName(a.emoji);
+    const name = await this.deps.store.canonicalEmoji(emojiName(a.emoji));
     const { ch, ts } = await this.targetMessage(a);
     const id = `${ts}:${name}`;
     try {
-      await this.slack.call("reactions.add", { channel: ch.id, timestamp: ts, name });
+      const { warning } = await performWrite(this.deps.store, {
+        clientId: this.client.id, channelId: ch.id, kind: "reaction", action: "create", target: id,
+      }, async () => {
+        await this.slack.call("reactions.add", { channel: ch.id, timestamp: ts, name });
+        return id;
+      });
+      return `Reacted :${name}: to ${ts}.${warning}`;
     } catch (e) {
       if (!(e instanceof SlackError && e.code === "already_reacted")) throw e;
       // The app's reaction is already there. Only treat it as ours if we recorded it ourselves;
@@ -828,12 +765,10 @@ export class ClientService {
         ? `Already reacted :${name}: to ${ts}.`
         : `:${name}: is already on that message from the connector app (not added by you, so it can't be removed here).`;
     }
-    await this.deps.store.recordPosted(this.client.id, ch.id, "reaction", id);
-    return `Reacted :${name}: to ${ts}.`;
   }
 
   async removeReaction(a: { channel?: string; ts?: string; permalink?: string; emoji: string }) {
-    const name = emojiName(a.emoji);
+    const name = await this.deps.store.canonicalEmoji(emojiName(a.emoji));
     let ts: string;
     let channelName = a.channel;
     if (a.permalink) {
@@ -846,14 +781,19 @@ export class ClientService {
     } else {
       throw new GuardError("Give ts or permalink.");
     }
-    const ch = await this.assertOwnPost("reaction", `${ts}:${name}`, channelName);
-    try {
-      await this.slack.call("reactions.remove", { channel: ch.id, timestamp: ts, name });
-    } catch (e) {
-      if (!(e instanceof SlackError && (e.code === "no_reaction" || e.code === "message_not_found"))) throw e;
-    }
-    await this.deps.store.forgetPosted(this.client.id, ch.id, "reaction", `${ts}:${name}`);
-    return `Removed :${name}: from ${ts}.`;
+    const id = `${ts}:${name}`;
+    const ch = await this.assertOwnPost("reaction", id, channelName);
+    const { warning } = await performWrite(this.deps.store, {
+      clientId: this.client.id, channelId: ch.id, kind: "reaction", action: "remove", target: id,
+    }, async () => {
+      try {
+        await this.slack.call("reactions.remove", { channel: ch.id, timestamp: ts, name });
+      } catch (e) {
+        if (!(e instanceof SlackError && (e.code === "no_reaction" || e.code === "message_not_found"))) throw e;
+      }
+      return id;
+    });
+    return `Removed :${name}: from ${ts}.${warning}`;
   }
 
   // ---------- scheduled messages ----------
@@ -871,19 +811,25 @@ export class ClientService {
       threadTs = parent.thread_ts ?? parent.ts;
     }
     // Slack doesn't apply a custom name to scheduled messages, so say who it's from in the text.
-    const text = `**${this.client.postAsName}:** ${await this.toMarkdown(ch.id, a.text)}`;
-    const r = await this.slack.call("chat.scheduleMessage", {
+    const text = this.checkedMarkdown(`**${this.client.postAsName}:** ${await this.toMarkdown(ch.id, a.text)}`);
+    const request = {
       channel: ch.id,
       markdown_text: text,
       post_at: postAt,
       thread_ts: threadTs,
       reply_broadcast: threadTs && a.also_send_to_channel ? true : undefined,
+    };
+    const when = isoInTz(postAt, this.client.timezone);
+    const { receipt, warning } = await performWrite(this.deps.store, {
+      clientId: this.client.id, channelId: ch.id, kind: "scheduled", action: "create", target: "@" + postAt, request,
+    }, async () => {
+      const r = await this.slack.call("chat.scheduleMessage", request);
+      return `${r.scheduled_message_id}@${r.post_at ?? postAt}`;
     });
-    await this.deps.store.recordPosted(this.client.id, ch.id, "scheduled", `${r.scheduled_message_id}@${r.post_at ?? postAt}`);
     return (
-      `Scheduled for ${isoInTz(r.post_at ?? postAt, this.client.timezone)}${threadTs ? " in the thread" : ""} ` +
-      `(id ${r.scheduled_message_id}). It will post under the app's name, starting "${this.client.postAsName}:". ` +
-      `Until then it can be cancelled with delete_scheduled_message; once posted it can't be edited here.`
+      `Scheduled for ${when}${threadTs ? " in the thread" : ""} ` +
+      `(id ${parseScheduledRecord(receipt).id}). It will post under the app's name, starting "${this.client.postAsName}:". ` +
+      `Cancel with delete_scheduled_message more than 60 seconds before delivery. Once posted it can't be edited here.${warning}`
     );
   }
 
@@ -903,21 +849,26 @@ export class ClientService {
     // (a fresh one may not be listed yet, and we must not lose the ability to cancel it).
     const live = new Set(pending.map((m) => m.id));
     const now = Math.floor(Date.now() / 1000);
+    const unconfirmed: string[] = [];
     for (const rec of records) {
-      if (!live.has(rec.id) && rec.postAt !== null && rec.postAt < now - 300) {
+      if (live.has(rec.id)) continue;
+      if (rec.postAt !== null && rec.postAt < now - 300) {
         await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", rec.raw);
-      }
+      } else unconfirmed.push(rec.id);
     }
-    if (!pending.length) return `${this.channelHeader(ch)}No scheduled messages.`;
+    const note = unconfirmed.length
+      ? `Slack has not confirmed the current status of ${unconfirmed.join(", ")}. Delivery may still occur.`
+      : "";
+    if (!pending.length) return this.channelHeader(ch) + (note || "No scheduled messages.");
     pending.sort((x, y) => x.post_at - y.post_at);
     const names = new Map<string, string>();
-    const lines = pending.map((m) => `${isoInTz(m.post_at, this.client.timezone)} · id ${m.id}\n${renderSlackText(m.text ?? "", names)}`);
-    return `${this.channelHeader(ch)}${pending.length} scheduled:\n\n${lines.join("\n\n")}`;
+    const lines = pending.map((m) => `${isoInTz(m.post_at, this.client.timezone)} · id ${m.id}\n${renderSlackText(visibleText(m, this.allowedChannels), names)}`);
+    return `${this.channelHeader(ch)}${pending.length} scheduled:\n\n${lines.join("\n\n")}${note ? "\n\n" + note : ""}`;
   }
 
   async deleteScheduledMessage(a: { channel?: string; scheduled_message_id: string }) {
     const id = a.scheduled_message_id.trim();
-    if (!/^Q[A-Z0-9]{6,}$/.test(id)) throw new GuardError(`Invalid scheduled message id "${a.scheduled_message_id}".`);
+    if (!SCHEDULED_ID.test(id)) throw new GuardError("Invalid scheduled message ID.");
     const candidates = a.channel ? [this.resolveChannel(a.channel)] : this.client.channels;
     let found: { ch: ClientChannel; raw: string } | null = null;
     for (const c of candidates) {
@@ -932,23 +883,23 @@ export class ClientService {
     }
     const { ch, raw } = found;
     try {
-      await this.slack.call("chat.deleteScheduledMessage", { channel: ch.id, scheduled_message_id: id });
+      const { warning } = await performWrite(this.deps.store, {
+        clientId: this.client.id, channelId: ch.id, kind: "scheduled", action: "remove", target: raw,
+      }, async () => {
+        await this.slack.call("chat.deleteScheduledMessage", { channel: ch.id, scheduled_message_id: id });
+        return raw;
+      });
+      return `Cancelled scheduled message ${id}.${warning}`;
     } catch (e) {
       if (!(e instanceof SlackError && e.code === "invalid_scheduled_message_id")) throw e;
-      await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", raw);
-      return `Scheduled message ${id} was already sent or cancelled.`;
+      throw new GuardError(
+        `Cancellation failed for ${id}. It may still be delivered or may have already been sent. Slack cannot cancel a message in the final 60 seconds.`,
+      );
     }
-    await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", raw);
-    return `Cancelled scheduled message ${id}.`;
   }
 }
 
-/** Stop hand-typed Slack control sequences from pinging the channel or mentioning arbitrary ids. */
-export function defuseSlackControls(text: string): string {
-  return text
-    .replace(/<([!@#])/g, "<\u200b$1")
-    .replace(/(^|[^\w])@(here|channel|everyone)\b/gi, "$1@\u200b$2");
-}
+export { defuseSlackControls } from "./markdown.ts";
 
 /** posted_items stores scheduled messages as "<scheduled_message_id>@<post_at>". */
 function parseScheduledRecord(raw: string): { raw: string; id: string; postAt: number | null } {
@@ -960,22 +911,19 @@ function parseScheduledRecord(raw: string): { raw: string; id: string; postAt: n
 export function emojiName(input: string): string {
   const name = input.trim().replace(/^:|:$/g, "").toLowerCase();
   if (!/^[a-z0-9_+'-]{1,100}(::skin-tone-[2-6])?$/.test(name)) {
-    throw new GuardError(`"${input}" isn't an emoji name. Use a name like white_check_mark or eyes.`);
+    throw new GuardError("Invalid emoji name. Use a name like white_check_mark or eyes.");
   }
   return name;
 }
 
-/** Replace "@Name" (longest names first) with <@U…> for the given people. Exported for tests. */
-export function mentionize(text: string, people: Person[]): string {
-  const named = people
-    .filter((p) => p.name && p.id)
-    .sort((x, y) => y.name.length - x.name.length);
-  let out = text;
-  for (const p of named) {
-    const esc = p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp(`(^|[^\\w<])@${esc}(?![\\w])`, "gi"), (_, pre: string) => `${pre}<@${p.id}>`);
+/** Resolve member names only in prose, preserving literal Markdown. */
+export function mentionize(text: string, people: Person[], comment = false): string {
+  try {
+    return formatOutgoing(text, people, comment);
+  } catch (e) {
+    if (e instanceof MarkdownError) throw new GuardError(e.message);
+    throw e;
   }
-  return out;
 }
 
 function fmtSize(n: number | undefined): string {
@@ -983,8 +931,4 @@ function fmtSize(n: number | undefined): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function capText(s: string): string {
-  return s.length > MAX_TEXT_OUT ? `${s.slice(0, MAX_TEXT_OUT)}\n\n[truncated: showing ${MAX_TEXT_OUT} of ${s.length} characters]` : s;
 }

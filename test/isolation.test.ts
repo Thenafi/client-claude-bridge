@@ -10,6 +10,7 @@ const NOW = Math.floor(Date.now() / 1000);
 const TS = `${NOW - 100}.000100`;
 const REPLY = `${NOW - 50}.000200`;
 const FILE = "F0FILE0001";
+const FILE_TS = `${NOW - 20}.000400`;
 
 /** A channel whose messages quote other channels, and a Slack that would happily answer for any channel. */
 function channelWithLeaks(slack: FakeSlack) {
@@ -22,20 +23,29 @@ function channelWithLeaks(slack: FakeSlack) {
       { title: "Plain link preview", text: "public page" },
     ],
   };
-  slack.handlers["conversations.history"] = () => ({ ok: true, messages: [message] });
+  slack.handlers["conversations.history"] = (p) => ({ ok: true, messages: p.oldest === FILE_TS
+    ? [{ ts: FILE_TS, bot_id: "BAPP", files: [{ id: FILE }] }]
+    : [message] });
   slack.handlers["conversations.replies"] = (p) => ({ ok: true, messages: [message, { ts: REPLY, thread_ts: p.ts, user: "USTAFF1", text: "reply" }] });
   slack.handlers["conversations.members"] = () => ({ ok: true, members: ["USTAFF1"] });
-  slack.handlers["files.list"] = () => ({ ok: true, files: [], paging: { pages: 1 } });
-  slack.handlers["files.info"] = () => ({ ok: true, file: { id: FILE, name: "a.txt", mimetype: "text/plain", filetype: "text", size: 1, created: NOW, url_private: "https://files.slack.com/a.txt", shares: { private: { [MINE]: [] } } } });
+  slack.handlers["files.list"] = () => ({ ok: true, files: [
+    { id: FILE, name: "visible-file", created: NOW, groups: [MINE] },
+    { id: "F0OTHER01", name: "SECRET", created: NOW, groups: ["C0OTHER01"] },
+    { id: "F0OTHER02", name: "SECRET", created: NOW },
+  ], paging: { pages: 1 } });
+  slack.handlers["files.info"] = () => ({ ok: true, file: { id: FILE, name: "a.txt", mimetype: "text/plain", filetype: "text", size: 1, created: NOW, url_private: "https://files.slack.com/a.txt", shares: { private: { [MINE]: [{ ts: FILE_TS }] } } } });
   slack.files["https://files.slack.com/a.txt"] = { body: "x", type: "text/plain" };
   slack.handlers["chat.postMessage"] = () => ({ ok: true, ts: `${NOW}.000300` });
   slack.handlers["chat.update"] = () => ({ ok: true });
   slack.handlers["chat.delete"] = () => ({ ok: true });
   slack.handlers["files.getUploadURLExternal"] = () => ({ ok: true, upload_url: "https://upload.example/u", file_id: FILE });
   slack.handlers["files.completeUploadExternal"] = () => ({ ok: true });
-  slack.handlers["files.delete"] = () => ({ ok: true });
-  slack.handlers["pins.list"] = () => ({ ok: true, items: [{ type: "message", channel: MINE, message }] });
-  slack.handlers["bookmarks.list"] = () => ({ ok: true, bookmarks: [] });
+  slack.handlers["pins.list"] = () => ({ ok: true, items: [
+    { type: "message", channel: MINE, message },
+    { type: "message", message: { ts: TS, text: "SECRET" } },
+    { type: "file", channel: MINE, file: { name: "SECRET", groups: ["C0OTHER01"] } },
+  ] });
+  slack.handlers["bookmarks.list"] = () => ({ ok: true, bookmarks: [{ title: "SECRET" }] });
   slack.handlers["reactions.add"] = () => ({ ok: true });
   slack.handlers["reactions.remove"] = () => ({ ok: true });
   slack.handlers["chat.scheduleMessage"] = () => ({ ok: true, scheduled_message_id: "Q0SCHED001", post_at: NOW + 3600 });
@@ -56,7 +66,7 @@ describe("channel isolation audit", () => {
       await svc.searchMessages({ query: "secret" }),
       await svc.searchMessages({ query: "see" }),
       await svc.listFiles({}),
-      (await svc.readFile({ file_id: FILE }))[0]!.type,
+      JSON.stringify(await svc.readFile({ file_id: FILE })),
       await svc.listMembers({}),
       await svc.sendMessage({ text: "hi", thread_ts: TS }),
       await svc.editMessage({ ts: `${NOW}.000300`, text: "hi2" }),
@@ -83,13 +93,16 @@ describe("channel isolation audit", () => {
     for (const m of methods) {
       expect([
         "auth.test", "conversations.history", "conversations.replies", "conversations.members", "users.info", "bots.info",
-        "files.list", "files.info", "files.getUploadURLExternal", "files.completeUploadExternal", "files.delete",
+        "files.list", "files.info", "files.getUploadURLExternal", "files.completeUploadExternal",
         "chat.postMessage", "chat.update", "chat.delete", "pins.list", "bookmarks.list", "reactions.add",
         "reactions.remove", "chat.scheduleMessage", "chat.scheduledMessages.list", "chat.deleteScheduledMessage",
       ]).toContain(m);
     }
     // 3. Content quoted from other channels never comes out, and search can't match on it.
     expect(outputs).not.toContain("SECRET");
+    expect(outputs).toContain("visible-file");
+    expect(outputs).toContain("a.txt");
+    expect(slack.callsTo("files.delete")).toHaveLength(0);
     expect(outputs.split("2 shared messages from another channel hidden").length).toBeGreaterThan(5);
     expect(outputs).toContain("quote from my own channel");
     expect(outputs).toContain("Plain link preview");

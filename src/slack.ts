@@ -43,8 +43,9 @@ const FRIENDLY: Record<string, string> = {
 };
 
 export function friendlySlackError(code: string, needed?: string): SlackError {
-  let msg = FRIENDLY[code] ?? `Slack returned an error: ${code}.`;
-  if (code === "missing_scope" && needed) msg += ` Needed scope: ${needed}.`;
+  if (!Object.hasOwn(FRIENDLY, code)) return new SlackError(code, "Slack could not complete the request.");
+  let msg = FRIENDLY[code]!;
+  if (code === "missing_scope" && needed && /^[a-z_:,]{1,80}$/.test(needed)) msg += ` Needed scope: ${needed}.`;
   return new SlackError(code, `${msg} (slack: ${code})`);
 }
 
@@ -57,13 +58,17 @@ export interface SlackCallOptions {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Thin Slack Web API client for the bot token. Honors 429 Retry-After.
- * Counts calls so long scans can stop at a cap.
- */
+/** One budget spans history, replies, retries and display-name lookups. */
+export interface ScanBudget {
+  deadline: number;
+  remaining: number;
+  cut: boolean;
+}
+
 export class SlackApi {
   calls = 0;
-  private workspaceUrl: string | null = null;
+  private workspace?: Promise<{ url: string; bot_id?: string; user_id?: string }>;
+  private budget?: ScanBudget;
 
   constructor(
     private readonly token: string,
@@ -71,72 +76,122 @@ export class SlackApi {
     private readonly baseUrl = "https://slack.com/api/",
   ) {}
 
+  /** The HTTP handler creates a fresh SlackApi per POST. Never leak limits to a later operation. */
+  async withBudget<T>(ms: number, calls: number, work: (budget: ScanBudget) => Promise<T>): Promise<T> {
+    if (this.budget) throw new Error("A scan is already in progress.");
+    this.budget = { deadline: Date.now() + ms, remaining: calls, cut: false };
+    try {
+      return await work(this.budget);
+    } finally {
+      this.budget = undefined;
+    }
+  }
+
+  private limitError(): SlackError {
+    if (this.budget) this.budget.cut = true;
+    return new SlackError("scan_limit", "Slack request time or call limit reached.");
+  }
+
   async call<T = any>(method: string, params: Record<string, unknown> = {}, opts: SlackCallOptions = {}): Promise<T> {
+    const form = new URLSearchParams();
+    if (!opts.json) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null) form.set(k, typeof v === "object" ? JSON.stringify(v) : String(v));
+      }
+    }
+    const body = opts.json ? JSON.stringify(params) : form.toString();
+    const contentType = opts.json ? "application/json; charset=utf-8" : "application/x-www-form-urlencoded";
+    const deadline = Math.min(opts.deadline ?? Infinity, this.budget?.deadline ?? Infinity, Date.now() + 30_000);
     for (let attempt = 0; ; attempt++) {
+      const timeout = deadline - Date.now();
+      if (timeout <= 0 || (this.budget && this.budget.remaining <= 0)) throw this.limitError();
+      if (this.budget) this.budget.remaining--;
       this.calls++;
-      let body: string;
-      let contentType: string;
-      if (opts.json) {
-        body = JSON.stringify(params);
-        contentType = "application/json; charset=utf-8";
-      } else {
-        const form = new URLSearchParams();
-        for (const [k, v] of Object.entries(params)) {
-          if (v === undefined || v === null) continue;
-          form.set(k, typeof v === "object" ? JSON.stringify(v) : String(v));
+      const signal = AbortSignal.timeout(Math.ceil(timeout));
+      try {
+        const res = await this.fetchImpl(this.baseUrl + method, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.token}`, "Content-Type": contentType },
+          body, signal, redirect: "error",
+        });
+        if (res.status === 429) {
+          await res.body?.cancel();
+          const retryAfter = Math.max(1, Number(res.headers.get("retry-after")) || 1);
+          const waitMs = retryAfter * 1000;
+          if (attempt >= 3 || Date.now() + waitMs >= deadline || this.budget?.remaining === 0) {
+            if (this.budget) this.budget.cut = true;
+            throw friendlySlackError("ratelimited");
+          }
+          await sleep(waitMs);
+          continue;
         }
-        body = form.toString();
-        contentType = "application/x-www-form-urlencoded";
-      }
-      const res = await this.fetchImpl(this.baseUrl + method, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.token}`, "Content-Type": contentType },
-        body,
-      });
-      if (res.status === 429) {
-        const retryAfter = Math.max(1, Number(res.headers.get("retry-after")) || 1);
-        const waitMs = retryAfter * 1000;
-        const tooLate = opts.deadline !== undefined && Date.now() + waitMs > opts.deadline;
-        if (attempt >= 3 || tooLate) {
-          throw new SlackError("ratelimited", `Slack is rate limiting the bot (retry after ${retryAfter}s). (slack: ratelimited)`);
+        if (!res.ok) {
+          await res.body?.cancel();
+          throw new SlackError(`http_${res.status}`, `Slack API HTTP ${res.status} on ${method}.`);
         }
-        await sleep(waitMs);
-        continue;
+        const data = (await res.json()) as any;
+        if (!data.ok) {
+          if (data.error === "ratelimited" && this.budget) this.budget.cut = true;
+          throw friendlySlackError(String(data.error ?? "unknown_error"), data.needed);
+        }
+        return data as T;
+      } catch (e) {
+        if (this.budget && signal.aborted) throw this.limitError();
+        throw e;
       }
-      if (!res.ok) throw new SlackError(`http_${res.status}`, `Slack API HTTP ${res.status} on ${method}.`);
-      const data = (await res.json()) as any;
-      if (!data.ok) throw friendlySlackError(String(data.error ?? "unknown_error"), data.needed);
-      return data as T;
     }
   }
 
-  /** e.g. https://example.slack.com/ (cached) */
+  private identity() {
+    return this.workspace ??= this.call<{ url: string; bot_id?: string; user_id?: string }>("auth.test").catch((e) => {
+      this.workspace = undefined;
+      throw e;
+    });
+  }
+
   async getWorkspaceUrl(): Promise<string> {
-    if (!this.workspaceUrl) {
-      const r = await this.call<{ url: string }>("auth.test");
-      this.workspaceUrl = r.url;
-    }
-    return this.workspaceUrl;
+    return (await this.identity()).url;
   }
 
-  /** Download a private file URL with the bot token. */
+  async getBotId(): Promise<string | null> {
+    return (await this.identity()).bot_id || null;
+  }
+
+  async getBotUserId(): Promise<string | null> {
+    return (await this.identity()).user_id || null;
+  }
+
+  /** Stop the transfer on overflow even for compressed or chunked responses. */
   async download(url: string, maxBytes: number): Promise<Buffer> {
     const u = new URL(url);
-    if (u.protocol !== "https:" || !(u.hostname === "files.slack.com" || u.hostname.endsWith(".slack.com"))) {
+    if (u.protocol !== "https:" || !u.hostname.endsWith(".slack.com") || u.username || u.password || u.port) {
       throw new SlackError("bad_file_url", "Refusing to download a file from outside Slack.");
     }
     this.calls++;
-    const res = await this.fetchImpl(url, { headers: { Authorization: `Bearer ${this.token}` }, redirect: "follow" });
-    if (!res.ok) throw new SlackError(`http_${res.status}`, `File download failed (HTTP ${res.status}).`);
-    const ct = res.headers.get("content-type") ?? "";
-    if (ct.startsWith("text/html")) {
-      throw new SlackError("download_html", "Slack returned a login page instead of the file; the bot may lack files:read.");
+    const res = await this.fetchImpl(url, {
+      headers: { Authorization: `Bearer ${this.token}` }, redirect: "error", signal: AbortSignal.timeout(30_000),
+    });
+    const reader = res.body?.getReader();
+    const tooLarge = new SlackError("too_large", `File is larger than ${maxBytes} bytes.`);
+    try {
+      if (!res.ok || !reader) throw new SlackError(`http_${res.status}`, `File download failed (HTTP ${res.status}).`);
+      if (res.headers.get("content-type")?.toLowerCase().startsWith("text/html")) {
+        throw new SlackError("download_html", "Slack returned a login page instead of the file.");
+      }
+      if (Number(res.headers.get("content-length")) > maxBytes) throw tooLarge;
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) throw tooLarge;
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks, size);
+    } finally {
+      await reader?.cancel().catch(() => {});
     }
-    const len = Number(res.headers.get("content-length"));
-    if (len && len > maxBytes) throw new SlackError("too_large", `File is larger than ${maxBytes} bytes.`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw new SlackError("too_large", `File is larger than ${maxBytes} bytes.`);
-    return buf;
   }
 
   /** Upload raw bytes to a URL from files.getUploadURLExternal. */
@@ -144,7 +199,7 @@ export class SlackApi {
     const form = new FormData();
     form.set("file", new Blob([new Uint8Array(bytes)]), filename);
     this.calls++;
-    const res = await this.fetchImpl(uploadUrl, { method: "POST", body: form });
+    const res = await this.fetchImpl(uploadUrl, { method: "POST", body: form, signal: AbortSignal.timeout(30_000) });
     if (!res.ok) throw new SlackError(`http_${res.status}`, `File upload failed (HTTP ${res.status}).`);
   }
 }

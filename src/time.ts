@@ -38,31 +38,45 @@ export function isoInTz(epochSeconds: number | string, tz: string): string {
  */
 export function parseTimeInput(input: string, tz: string, nowMs = Date.now()): number {
   const s = input.trim().toLowerCase();
+  const invalid = () => new Error("Can't read the time. Use 7d, 2026-12-01, or 2026-12-01T09:00:00-05:00.");
   const rel = /^(\d+(?:\.\d+)?)\s*(m|min|h|d|w)$/.exec(s);
   if (rel) {
     const n = Number(rel[1]);
     const unit = { m: 60, min: 60, h: 3600, d: 86400, w: 604800 }[rel[2] as "m" | "min" | "h" | "d" | "w"];
-    return Math.floor(nowMs / 1000 - n * unit);
+    const value = Math.floor(nowMs / 1000 - n * unit);
+    if (!Number.isFinite(value) || value < Date.UTC(1000, 0, 1) / 1000) throw invalid();
+    return value;
   }
   if (s === "today" || s === "yesterday") {
-    const ymd = isoInTz(nowMs / 1000, tz).slice(0, 10);
-    const start = localToEpoch(ymd, "00:00:00", tz);
-    return s === "today" ? start : start - 86400;
+    // Subtract a calendar day before resolving the offset. A local day can be 23 or 25 hours.
+    const wall = new Date(nowMs + tzOffsetMinutes(nowMs, tz) * 60_000);
+    if (s === "yesterday") wall.setUTCDate(wall.getUTCDate() - 1);
+    return localToEpoch(wall.setUTCHours(0, 0, 0, 0), tz);
   }
   if (/^\d{9,10}(\.\d+)?$/.test(s)) return Math.floor(Number(s));
-  const naive = /^(\d{4}-\d{2}-\d{2})(?:[t ](\d{2}:\d{2}(?::\d{2})?))?$/.exec(s);
-  if (naive) return localToEpoch(naive[1]!, naive[2] ?? "00:00:00", tz);
-  const ms = Date.parse(input.trim());
-  if (!Number.isNaN(ms)) return Math.floor(ms / 1000);
-  throw new Error(`Can't read the time "${input}". Use e.g. 7d, 2026-12-01, or 2026-12-01T09:00:00-05:00.`);
+  const date = /^(\d{4}-\d{2}-\d{2})(?:[t ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
+  if (!date) throw invalid();
+  const ymd = date[1]!;
+  const hms = (date[2] ?? "00:00").slice(0, 8);
+  const wall = Date.parse(`${ymd}T${hms}Z`);
+  // Date.parse can normalize invalid calendar dates and 24:00 into the following day.
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 10) !== ymd || wall < Date.UTC(1000, 0, 1)) {
+    throw invalid();
+  }
+  if (!date[3]) return localToEpoch(wall, tz);
+  const ms = Date.parse(`${ymd}T${hms}${date[3]}`);
+  if (!Number.isFinite(ms)) throw invalid();
+  return ms / 1000;
 }
 
-function localToEpoch(ymd: string, hms: string, tz: string): number {
-  const [y, mo, d] = ymd.split("-").map(Number) as [number, number, number];
-  const [h, mi, se = 0] = hms.split(":").map(Number) as [number, number, number?];
-  const guess = Date.UTC(y, mo - 1, d, h, mi, se);
-  // Two passes handle DST edges well enough for "since/until" filters.
-  let off = tzOffsetMinutes(guess, tz);
-  off = tzOffsetMinutes(guess - off * 60000, tz);
-  return Math.floor((guess - off * 60000) / 1000);
+/** Try the offsets on both sides of the requested wall time and keep only exact round trips. */
+function localToEpoch(wall: number, tz: string): number {
+  const day = 86_400_000;
+  const offsets = new Set([tzOffsetMinutes(wall - day, tz), tzOffsetMinutes(wall + day, tz)]);
+  const matches = [...offsets]
+    .map((offset) => wall - offset * 60_000)
+    .filter((ms) => ms + tzOffsetMinutes(ms, tz) * 60_000 === wall);
+  if (!matches.length) throw new Error("Can't read the time. That local time does not exist. Choose another time.");
+  if (matches.length > 1) throw new Error("Can't read the time. That local time occurs twice. Include an explicit UTC offset.");
+  return matches[0]! / 1000;
 }

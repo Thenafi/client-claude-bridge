@@ -1,10 +1,8 @@
-app = "client-claude-bridge"
+# Select the deployment with fly deploy --app <your-app> or FLY_APP.
 primary_region = "iad"
 
 [env]
   PORT = "8080"
-  # Used by the client scripts when run on the machine (fly ssh console)
-  SERVER_URL = "https://client-claude-bridge.fly.dev"
 
 [http_service]
   internal_port = 8080
@@ -16,8 +14,8 @@ primary_region = "iad"
 
   [http_service.concurrency]
     type = "requests"
-    soft_limit = 50
-    hard_limit = 100
+    soft_limit = 3
+    hard_limit = 6
 
   [[http_service.checks]]
     grace_period = "10s"

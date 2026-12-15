@@ -17,6 +17,8 @@ const KEY_RE = /^[A-Za-z0-9_-]{20,128}$/;
  * Returns null for anything that is not a plausible key.
  */
 export function extractKey(pathname: string, authorization: string | undefined): string | null {
+  const bearer = authorization?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+  if (pathname === "/mcp") return bearer && KEY_RE.test(bearer) ? bearer : null;
   const m = /^\/mcp\/([^/]+)\/?$/.exec(pathname);
   if (m) {
     let candidate: string;
@@ -25,11 +27,9 @@ export function extractKey(pathname: string, authorization: string | undefined):
     } catch {
       return null;
     }
+    // Never silently select one client's key over another's.
+    if (authorization !== undefined && bearer !== candidate) return null;
     return KEY_RE.test(candidate) ? candidate : null;
-  }
-  if (authorization) {
-    const b = /^Bearer\s+(\S+)\s*$/i.exec(authorization);
-    if (b && KEY_RE.test(b[1]!)) return b[1]!;
   }
   return null;
 }
@@ -46,7 +46,7 @@ export async function authenticate(
   const key = extractKey(pathname, authorization);
   if (!key) return DENY;
   const client = await store.findClientByKeyHash(hashKey(key));
-  if (!client || !client.enabled) return DENY;
+  if (!client?.enabled || !client.clientUserId) return DENY;
   if (client.channels.length === 0) return DENY;
   return { ok: true, client };
 }

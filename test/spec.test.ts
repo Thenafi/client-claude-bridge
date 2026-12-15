@@ -44,6 +44,11 @@ describe("MCP spec: transport", () => {
     expect(originAllowed("https://claude.ai.evil.example", DEFAULT_ORIGINS)).toBe(false);
     expect(originAllowed("http://claude.ai", DEFAULT_ORIGINS)).toBe(false);
     expect(originAllowed("null", DEFAULT_ORIGINS)).toBe(false);
+    for (const origin of ["", "https://claude.ai/", "https://claude.ai/path", "https://user@claude.ai",
+      "https://claude.ai?query", "https://claude.ai#fragment", "https://a..claude.ai", "https://a.claude.ai:8443"]) {
+      expect(originAllowed(origin, DEFAULT_ORIGINS)).toBe(false);
+      expect((await post(init(), { origin })).status).toBe(403);
+    }
   });
 
   it("GET (no SSE stream offered) is 405", async () => {
@@ -59,6 +64,7 @@ describe("MCP spec: transport", () => {
   it("unsupported MCP-Protocol-Version header gets 400", async () => {
     const r = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { "mcp-protocol-version": "1999-01-01" });
     expect(r.status).toBe(400);
+    expect((await post(init(), { "mcp-protocol-version": "1999-01-01" })).status).toBe(400);
   });
 });
 
@@ -66,7 +72,7 @@ describe("MCP spec: lifecycle and tools", () => {
   it("negotiates the latest version and describes itself", async () => {
     const r = await (await post(init("2025-11-25"))).json();
     expect(r.result.protocolVersion).toBe("2025-11-25");
-    expect(r.result.capabilities.tools).toBeDefined();
+    expect(r.result.capabilities.tools).toEqual({ listChanged: false });
     expect(r.result.serverInfo).toMatchObject({ name: "client-claude-bridge", title: "Client Claude Bridge", websiteUrl: expect.stringMatching(/^https:/) });
     expect(r.result.serverInfo.icons[0].src).toMatch(/^https:\/\/.+\.png$/);
     const old = await (await post(init("2025-06-18"))).json();
@@ -87,21 +93,36 @@ describe("MCP spec: lifecycle and tools", () => {
 
   it("invalid tool input comes back as an isError tool result; unknown tool as a JSON-RPC error", async () => {
     const bad = await (await post({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "send_message", arguments: { text: 5 } } }, { "mcp-protocol-version": "2025-11-25" })).json();
-    expect(bad.result?.isError ?? bad.error).toBeTruthy();
+    expect(bad.result.isError).toBe(true);
+    expect(bad.error).toBeUndefined();
     const unknown = await (await post({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "nope", arguments: {} } }, { "mcp-protocol-version": "2025-11-25" })).json();
-    expect(unknown.error ?? unknown.result?.isError).toBeTruthy();
+    expect(unknown.error.code).toBe(-32602);
+    expect(unknown.result).toBeUndefined();
+    expect(JSON.stringify(unknown)).not.toContain("nope");
   });
 
-  it("rate limits tool calls per client, reported as a tool error", async () => {
-    const call = (id: number) => post({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "list_members", arguments: {} } }, { "mcp-protocol-version": "2025-11-25" });
-    // 3 per minute in this server, and the previous test already used 2.
-    let limited: any = null;
-    for (let i = 0; i < 4 && !limited; i++) {
-      const j = await (await call(10 + i)).json();
-      if (j.result?.isError && /Too many actions/.test(j.result.content[0].text)) limited = j;
+  it("charges only validated calls, rejects batches, and still validates the transport when limited", async () => {
+    const call = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "list_members", arguments: {} } });
+    const batch = [call(6), { jsonrpc: "2.0", id: 7, method: "tools/list" }];
+    expect((await post(batch)).status).toBe(400);
+    expect((await post([call(8)])).status).toBe(400);
+    expect((await post(call(9), { accept: "application/json" })).status).toBe(406);
+    const invalid = await post({ ...call(10), params: { name: "list_members", arguments: { offset: -1 } } });
+    expect((await invalid.json()).result.isError).toBe(true);
+    for (const id of [11, 12, 13]) {
+      const r = await (await post(call(id))).json();
+      expect(r.result.isError).toBeFalsy();
+      expect(r.result.content[0].text).toContain("members");
     }
-    expect(limited).not.toBeNull();
-    expect(limited.id).toBeGreaterThanOrEqual(10);
+    const limited = await post(call(14));
+    expect(limited.headers.get("retry-after")).toBe("60");
+    const j = await limited.json();
+    expect(j.id).toBe(14);
+    expect(j.result.isError).toBe(true);
+    expect(j.result.content[0].text).toMatch(/Too many actions/);
+    expect((await post(batch)).status).toBe(400);
+    expect((await post(call(15), { "mcp-protocol-version": "1999-01-01" })).status).toBe(400);
+    expect((await post(call(16), { "content-type": "text/plain" })).status).toBe(415);
   });
 
   it("the limiter window slides", () => {

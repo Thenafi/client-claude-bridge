@@ -8,6 +8,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "migrate": "tsx scripts/migrate.ts",
+    "reconcile": "tsx scripts/reconcile.ts",
     "add-client": "tsx scripts/add-client.ts",
     "rotate-key": "tsx scripts/rotate-key.ts",
     "disable-client": "tsx scripts/disable-client.ts",
@@ -18,6 +19,7 @@
   "dependencies": {
     "@libsql/client": "^0.18.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "mdast-util-from-markdown": "^2.1.0",
     "sharp": "^0.35.6",
     "tsx": "^4.23.16",
     "unpdf": "^3.1.0",

@@ -57,27 +57,60 @@ describe("delete_file", () => {
     const ctx = await makeService();
     ctx.slack.handlers["files.getUploadURLExternal"] = () => ({ ok: true, upload_url: "https://upload.example/u", file_id: FILE });
     ctx.slack.handlers["files.completeUploadExternal"] = () => ({ ok: true });
-    ctx.slack.handlers["files.delete"] = () => ({ ok: true });
     await ctx.svc.uploadFile({ filename: "a.txt", text_content: "a" });
     return ctx;
   }
-  it("works right after upload, before Slack lists the share", async () => {
+  it("rechecks a fresh upload and refuses when Slack still omits shares", async () => {
     const { svc, slack } = await uploaded();
     slack.handlers["files.info"] = () => ({ ok: true, file: { id: FILE, shares: {} } });
-    await expect(svc.deleteFile({ file_id: FILE })).resolves.toContain("Deleted");
-    expect(slack.callsTo("files.delete")).toHaveLength(1);
+    await expect(svc.deleteFile({ file_id: FILE })).rejects.toThrow(/verify/);
+    expect(slack.callsTo("files.info")).toHaveLength(2);
+    expect(slack.callsTo("files.delete")).toHaveLength(0);
+    expect(slack.callsTo("chat.delete")).toHaveLength(0);
   });
   it("treats a file already deleted in Slack as deleted and clears the record", async () => {
     const { svc, slack, store, client } = await uploaded();
-    slack.handlers["files.info"] = () => ({ ok: false, error: "file_not_found" });
+    slack.handlers["files.info"] = () => ({ ok: false, error: "file_deleted" });
     await expect(svc.deleteFile({ file_id: FILE })).resolves.toContain("already deleted");
     expect(await store.findPosted(client.id, "file", FILE)).toEqual([]);
   });
   it("still refuses when the file now lives only in another channel", async () => {
     const { svc, slack } = await uploaded();
     slack.handlers["files.info"] = () => ({ ok: true, file: { id: FILE, shares: { private: { C0OTHER01: [] } } } });
-    await expect(svc.deleteFile({ file_id: FILE })).rejects.toThrow(/no longer in your channel/);
+    await expect(svc.deleteFile({ file_id: FILE })).rejects.toThrow(/verify/);
     expect(slack.callsTo("files.delete")).toHaveLength(0);
+    expect(slack.callsTo("chat.delete")).toHaveLength(0);
+  });
+  it.each([
+    { groups: ["C0OTHER01"] }, { ims: ["D0DIRECT01"] }, { has_more_shares: true },
+    { skipped_shares: true }, { public_url_shared: true }, { private_channels_with_file_access_count: 2 },
+    { shares: { private: { C0PAT0001: [{ts: "1734260000.000123"}], C0OTHER01: [{}] } } },
+  ])("refuses mixed or incomplete shares %j", async (extra) => {
+    const { svc, slack, store, client } = await uploaded();
+    slack.handlers["files.info"] = () => ({ ok: true, file: {
+      id: FILE, shares: { private: { C0PAT0001: [{ts: "1734260000.000123"}] } }, ...extra,
+    } });
+    await expect(svc.deleteFile({ file_id: FILE })).rejects.toThrow(/verify/);
+    expect(slack.callsTo("files.delete")).toHaveLength(0);
+    expect(slack.callsTo("chat.delete")).toHaveLength(0);
+    expect(await store.findPosted(client.id, "file", FILE)).toEqual(["C0PAT0001"]);
+  });
+  it("never infers authorship from two missing user IDs", async () => {
+    const { svc, slack } = await uploaded();
+    const ts = "1734260000.000123";
+    slack.handlers["auth.test"] = () => ({ ok: true, url: "https://example.slack.com" });
+    slack.handlers["files.info"] = () => ({ ok: true, file: { id: FILE, shares: { private: { C0PAT0001: [{ ts }] } } } });
+    slack.handlers["conversations.history"] = () => ({ ok: true, messages: [{ ts, user: null, files: [{ id: FILE }] }] });
+    await expect(svc.deleteFile({ file_id: FILE })).rejects.toThrow(/original file post/);
+    expect(slack.callsTo("chat.delete")).toHaveLength(0);
+  });
+  it("refuses a reshare made by someone else", async () => {
+    const { svc, slack } = await uploaded();
+    const ts = "1734260000.000123";
+    slack.handlers["files.info"] = () => ({ ok: true, file: { id: FILE, shares: { private: { C0PAT0001: [{ ts }] } } } });
+    slack.handlers["conversations.history"] = () => ({ ok: true, messages: [{ ts, user: "USTAFF1", files: [{ id: FILE }] }] });
+    await expect(svc.deleteFile({ file_id: FILE })).rejects.toThrow(/original file post/);
+    expect(slack.callsTo("chat.delete")).toHaveLength(0);
   });
 });
 

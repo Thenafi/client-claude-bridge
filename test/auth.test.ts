@@ -11,8 +11,13 @@ describe("extractKey", () => {
     expect(extractKey("/mcp", `Bearer ${PAT_KEY}`)).toBe(PAT_KEY);
     expect(extractKey("/mcp", `bearer ${PAT_KEY}`)).toBe(PAT_KEY);
   });
-  it("prefers the path key", () => {
-    expect(extractKey(`/mcp/${PAT_KEY}`, `Bearer ${BOB_KEY}`)).toBe(PAT_KEY);
+  it("rejects conflicting credentials and Bearer auth on extra paths", () => {
+    expect(extractKey(`/mcp/${PAT_KEY}`, `Bearer ${BOB_KEY}`)).toBeNull();
+    expect(extractKey(`/mcp/${PAT_KEY}`, `Bearer ${PAT_KEY}`)).toBe(PAT_KEY);
+    expect(extractKey(`/mcp/${PAT_KEY}`, "Basic other")).toBeNull();
+    for (const path of ["/mcp/", "/mcp/short", "/mcp/a/b", "/other"]) {
+      expect(extractKey(path, `Bearer ${PAT_KEY}`)).toBeNull();
+    }
   });
   it("rejects missing or malformed keys", () => {
     expect(extractKey("/mcp", undefined)).toBeNull();
@@ -40,6 +45,14 @@ describe("authenticate (key lookup)", () => {
     if (r.ok) {
       expect(r.client.id).toBe("p001");
       expect(r.client.channels).toEqual([{ id: "C0PAT0001", name: "p001-lakeview" }]);
+    }
+  });
+  it("denies clients without an assigned Slack member or channel", async () => {
+    const store = await makeStore();
+    const client = (await store.findClientByKeyHash(hashKey(PAT_KEY)))!;
+    for (const patch of [{ clientUserId: null }, { channels: [] }]) {
+      store.findClientByKeyHash = async () => ({ ...client, ...patch });
+      expect(await authenticate(store, "/mcp", `Bearer ${PAT_KEY}`)).toMatchObject({ ok: false, status: 401 });
     }
   });
   it("returns 401 for unknown keys", async () => {
