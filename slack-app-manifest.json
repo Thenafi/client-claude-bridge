@@ -1,0 +1,33 @@
+{
+  "display_information": {
+    "name": "Client Claude Bridge",
+    "description": "Lets guest clients use Claude in their own Slack channel.",
+    "background_color": "#1d3557"
+  },
+  "features": {
+    "bot_user": {
+      "display_name": "Client Claude Bridge",
+      "always_online": false
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "groups:history",
+        "groups:read",
+        "channels:history",
+        "channels:read",
+        "chat:write",
+        "chat:write.customize",
+        "files:read",
+        "files:write",
+        "users:read"
+      ]
+    }
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "client-claude-bridge",
+  "version": "1.0.0",
+  "description": "MCP connector that gives Slack guest clients Claude access to their own channel",
+  "scripts": {
+    "start": "node --import tsx src/main.ts",
+    "dev": "tsx watch src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "migrate": "tsx scripts/migrate.ts",
+    "add-client": "tsx scripts/add-client.ts",
+    "rotate-key": "tsx scripts/rotate-key.ts",
+    "disable-client": "tsx scripts/disable-client.ts",
+    "enable-client": "tsx scripts/enable-client.ts",
+    "list-clients": "tsx scripts/list-clients.ts"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "sharp": "^0.35.6",
+    "tsx": "^4.23.16",
+    "unpdf": "^3.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}

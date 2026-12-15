@@ -1,0 +1,31 @@
+app = "client-claude-bridge"
+primary_region = "iad"
+
+[env]
+  PORT = "8080"
+  # Used by the client scripts when run on the machine (fly ssh console)
+  SERVER_URL = "https://client-claude-bridge.fly.dev"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # The machine sleeps when idle and wakes on the next request (a few seconds).
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 50
+    hard_limit = 100
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/health"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
