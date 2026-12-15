@@ -74,19 +74,24 @@ describe("HTTP surface", () => {
     expect(r.status).toBe(200);
   });
 
-  it("lists 12 tools with hints; one-channel clients get no channel argument", async () => {
+  it("lists 21 tools with hints; one-channel clients get no channel argument", async () => {
     const j = await (await rpc(`/mcp/${PAT_KEY}`, list)).json();
     const tools = j.result.tools as any[];
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "delete_file", "delete_message", "edit_message", "get_message", "list_files", "list_members",
-      "read_file", "read_messages", "read_thread", "search_messages", "send_message", "upload_file",
+      "add_reaction", "delete_file", "delete_message", "delete_scheduled_message", "edit_message", "get_message",
+      "list_bookmarks", "list_files", "list_members", "list_pins", "list_scheduled_messages", "my_mentions",
+      "read_file", "read_messages", "read_thread", "recent_activity", "remove_reaction", "schedule_message",
+      "search_messages", "send_message", "upload_file",
     ]);
     const by = Object.fromEntries(tools.map((t) => [t.name, t]));
-    for (const n of ["read_messages", "read_thread", "get_message", "search_messages", "list_files", "read_file", "list_members"]) {
+    for (const n of ["read_messages", "read_thread", "get_message", "search_messages", "list_files", "read_file", "list_members",
+      "recent_activity", "my_mentions", "list_pins", "list_bookmarks", "list_scheduled_messages"]) {
       expect(by[n].annotations.readOnlyHint).toBe(true);
     }
     expect(by.delete_message.annotations.destructiveHint).toBe(true);
     expect(by.delete_file.annotations.destructiveHint).toBe(true);
+    expect(by.remove_reaction.annotations.destructiveHint).toBe(true);
+    expect(by.delete_scheduled_message.annotations.destructiveHint).toBe(true);
     for (const t of tools) {
       expect(Object.keys(t.inputSchema.properties ?? {})).not.toContain("channel");
       expect(JSON.stringify(t.inputSchema)).not.toMatch(/channel_id/);

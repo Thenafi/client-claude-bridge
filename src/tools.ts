@@ -221,5 +221,117 @@ export function buildServer(client: ClientRecord, svc: ClientService, orgName?: 
     (a) => run(() => svc.listMembers(a)),
   );
 
+  server.registerTool(
+    "recent_activity",
+    {
+      title: "Recent activity",
+      description:
+        "What happened lately, newest activity first: new posts AND older threads that got new replies (threads started up to 90 days ago). Each shows reply count and when the thread was last active.",
+      inputSchema: { ...channel, since: z.string().default("24h").describe("e.g. 24h, 3d, today, 2026-12-01") },
+      annotations: RO,
+    },
+    (a) => run(() => svc.recentActivity(a)),
+  );
+
+  server.registerTool(
+    "my_mentions",
+    {
+      title: `Mentions of ${client.name}`,
+      description: `Messages and thread replies that @-mention ${client.name}, newest first.`,
+      inputSchema: { ...channel, since: z.string().default("7d").describe("e.g. 7d, 30d, 2026-12-01") },
+      annotations: RO,
+    },
+    (a) => run(() => svc.myMentions(a)),
+  );
+
+  server.registerTool(
+    "list_pins",
+    {
+      title: "Pinned items",
+      description: "Messages and files pinned in the channel (often house rules, access info and key links).",
+      inputSchema: { ...channel },
+      annotations: RO,
+    },
+    (a) => run(() => svc.listPins(a)),
+  );
+
+  server.registerTool(
+    "list_bookmarks",
+    {
+      title: "Channel bookmarks",
+      description: "Links bookmarked at the top of the channel.",
+      inputSchema: { ...channel },
+      annotations: RO,
+    },
+    (a) => run(() => svc.listBookmarks(a)),
+  );
+
+  const target = {
+    ts: z.string().optional().describe("ts of the message"),
+    permalink: z.string().optional().describe("or its Slack link"),
+    emoji: z.string().describe("emoji name, e.g. white_check_mark, eyes, +1"),
+  };
+
+  server.registerTool(
+    "add_reaction",
+    {
+      title: "Add a reaction",
+      description: `React to a message with an emoji, e.g. ✅ to show it's been seen. The reaction appears from the connector app, not from ${client.name}'s account.`,
+      inputSchema: { ...channel, ...target },
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    (a) => run(() => svc.addReaction(a)),
+  );
+
+  server.registerTool(
+    "remove_reaction",
+    {
+      title: "Remove a reaction",
+      description: "Remove a reaction previously added through this connector.",
+      inputSchema: { ...channel, ...target },
+      annotations: DESTRUCTIVE,
+    },
+    (a) => run(() => svc.removeReaction(a)),
+  );
+
+  server.registerTool(
+    "schedule_message",
+    {
+      title: "Schedule a message",
+      description: `Schedule a message for later (1 minute to 120 days ahead). It posts under the app's name and starts with "${client.postAsName}:". Get ${client.name}'s OK on the exact text and time first.`,
+      inputSchema: {
+        ...channel,
+        text: z.string().min(1),
+        post_at: z.string().describe(`When, in ${client.timezone} unless an offset is given: e.g. 2026-12-19 09:00, or ISO 8601`),
+        thread_ts: z.string().optional(),
+        also_send_to_channel: z.boolean().default(false),
+      },
+      annotations: WRITE,
+    },
+    (a) => run(() => svc.scheduleMessage(a)),
+  );
+
+  server.registerTool(
+    "list_scheduled_messages",
+    {
+      title: "List scheduled messages",
+      description: "Messages scheduled through this connector that haven't been sent yet.",
+      inputSchema: { ...channel },
+      annotations: RO,
+    },
+    (a) => run(() => svc.listScheduledMessages(a)),
+  );
+
+  server.registerTool(
+    "delete_scheduled_message",
+    {
+      title: "Cancel a scheduled message",
+      description: "Cancel a message scheduled through this connector, before it is sent.",
+      inputSchema: { ...channel, scheduled_message_id: z.string().describe("e.g. Q0123ABCD") },
+      annotations: DESTRUCTIVE,
+    },
+    (a) => run(() => svc.deleteScheduledMessage(a)),
+  );
+
   return server;
 }

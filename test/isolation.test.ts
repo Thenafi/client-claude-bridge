@@ -34,6 +34,13 @@ function channelWithLeaks(slack: FakeSlack) {
   slack.handlers["files.getUploadURLExternal"] = () => ({ ok: true, upload_url: "https://upload.example/u", file_id: FILE });
   slack.handlers["files.completeUploadExternal"] = () => ({ ok: true });
   slack.handlers["files.delete"] = () => ({ ok: true });
+  slack.handlers["pins.list"] = () => ({ ok: true, items: [{ type: "message", channel: MINE, message }] });
+  slack.handlers["bookmarks.list"] = () => ({ ok: true, bookmarks: [] });
+  slack.handlers["reactions.add"] = () => ({ ok: true });
+  slack.handlers["reactions.remove"] = () => ({ ok: true });
+  slack.handlers["chat.scheduleMessage"] = () => ({ ok: true, scheduled_message_id: "Q0SCHED001", post_at: NOW + 3600 });
+  slack.handlers["chat.scheduledMessages.list"] = () => ({ ok: true, scheduled_messages: [{ id: "Q0SCHED001", channel_id: MINE, post_at: NOW + 3600, text: "x" }] });
+  slack.handlers["chat.deleteScheduledMessage"] = () => ({ ok: true });
 }
 
 describe("channel isolation audit", () => {
@@ -56,6 +63,15 @@ describe("channel isolation audit", () => {
       await svc.deleteMessage({ ts: `${NOW}.000300` }),
       await svc.uploadFile({ filename: "x.txt", text_content: "x" }),
       await svc.deleteFile({ file_id: FILE }),
+      await svc.recentActivity({ since: "1d" }),
+      await svc.myMentions({}),
+      await svc.listPins({}),
+      await svc.listBookmarks({}),
+      await svc.addReaction({ ts: TS, emoji: "eyes" }),
+      await svc.removeReaction({ ts: TS, emoji: "eyes" }),
+      await svc.scheduleMessage({ text: "later", post_at: String(NOW + 3600) }),
+      await svc.listScheduledMessages({}),
+      await svc.deleteScheduledMessage({ scheduled_message_id: "Q0SCHED001" }),
     ].join("\n");
 
     // 1. Every Slack call that names a channel names this client's channel.
@@ -68,12 +84,13 @@ describe("channel isolation audit", () => {
       expect([
         "auth.test", "conversations.history", "conversations.replies", "conversations.members", "users.info", "bots.info",
         "files.list", "files.info", "files.getUploadURLExternal", "files.completeUploadExternal", "files.delete",
-        "chat.postMessage", "chat.update", "chat.delete",
+        "chat.postMessage", "chat.update", "chat.delete", "pins.list", "bookmarks.list", "reactions.add",
+        "reactions.remove", "chat.scheduleMessage", "chat.scheduledMessages.list", "chat.deleteScheduledMessage",
       ]).toContain(m);
     }
     // 3. Content quoted from other channels never comes out, and search can't match on it.
     expect(outputs).not.toContain("SECRET");
-    expect(outputs).toContain("2 shared messages from another channel hidden");
+    expect(outputs.split("2 shared messages from another channel hidden").length).toBeGreaterThan(5);
     expect(outputs).toContain("quote from my own channel");
     expect(outputs).toContain("Plain link preview");
     expect(outputs).toMatch(/0 matches/);

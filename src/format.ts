@@ -123,7 +123,10 @@ export function formatMessage(m: SlackMessage, ctx: RenderContext, opts: { inThr
 
   const meta: string[] = [];
   const isReply = Boolean(m.thread_ts && m.thread_ts !== m.ts);
-  if (!opts.inThread && m.reply_count) meta.push(`${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"}`);
+  if (!opts.inThread && m.reply_count) {
+    const last = m.latest_reply ? `, last ${isoInTz(m.latest_reply, ctx.tz)}` : "";
+    meta.push(`${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"}${last}`);
+  }
   if (isReply && !opts.inThread) meta.push(`reply in thread ${m.thread_ts}`);
   if (m.subtype === "thread_broadcast") meta.push("also sent to channel");
   const files = (m.files ?? []).filter((f) => f.mode !== "tombstone");

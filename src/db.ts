@@ -17,7 +17,7 @@ export interface ClientRecord {
   channels: ClientChannel[];
 }
 
-export type PostedKind = "message" | "file";
+export type PostedKind = "message" | "file" | "reaction" | "scheduled";
 
 /** Everything the server needs from storage. Prepared statements only. */
 export interface Store {
@@ -26,6 +26,8 @@ export interface Store {
   /** Channels where this client posted the item (empty when it didn't). A ts is unique only per channel. */
   findPosted(clientId: string, kind: PostedKind, slackId: string): Promise<string[]>;
   forgetPosted(clientId: string, channelId: string, kind: PostedKind, slackId: string): Promise<void>;
+  /** Ids of everything of one kind this client created in one channel. */
+  listPosted(clientId: string, channelId: string, kind: PostedKind): Promise<string[]>;
 }
 
 export function openDatabase(url: string, authToken?: string): LibsqlClient {
@@ -83,5 +85,13 @@ export class LibsqlStore implements Store {
       sql: `DELETE FROM posted_items WHERE client_id = ? AND channel_id = ? AND kind = ? AND slack_id = ?`,
       args: [clientId, channelId, kind, slackId],
     });
+  }
+
+  async listPosted(clientId: string, channelId: string, kind: PostedKind): Promise<string[]> {
+    const rs = await this.db.execute({
+      sql: `SELECT slack_id FROM posted_items WHERE client_id = ? AND channel_id = ? AND kind = ?`,
+      args: [clientId, channelId, kind],
+    });
+    return rs.rows.map((r) => String(r.slack_id));
   }
 }

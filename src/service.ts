@@ -1,4 +1,4 @@
-import type { ClientChannel, ClientRecord, Store } from "./db.ts";
+import type { ClientChannel, ClientRecord, PostedKind, Store } from "./db.ts";
 import {
   collectUserIds,
   formatMessage,
@@ -31,6 +31,17 @@ export interface Limits {
 }
 
 export const DEFAULT_LIMITS: Limits = { searchBudgetMs: 25_000, searchMaxCalls: 400, searchMaxMessages: 5_000 };
+
+interface Scan {
+  deadline: number;
+  top: SlackMessage[];
+  all: SlackMessage[];
+  threads: number;
+  scanned: number;
+  fromCache: number;
+  skipped: number;
+  cutReasons: string[];
+}
 
 export interface Deps {
   slack: SlackApi;
@@ -155,7 +166,7 @@ export class ClientService {
    * A message ts is unique only within one channel, so for multi-channel clients the
    * channel name settles any ambiguity.
    */
-  async assertOwnPost(kind: "message" | "file", slackId: string, channelName?: string): Promise<ClientChannel> {
+  async assertOwnPost(kind: PostedKind, slackId: string, channelName?: string): Promise<ClientChannel> {
     let channelIds = (await this.deps.store.findPosted(this.client.id, kind, slackId)).filter((id) =>
       this.client.channels.some((c) => c.id === id),
     );
@@ -168,11 +179,13 @@ export class ClientService {
     }
     const channelId = channelIds[0];
     if (!channelId) {
-      throw new GuardError(
-        kind === "message"
-          ? `You can only edit or delete messages posted through this connector as '${this.client.postAsName}'.`
-          : `You can only delete files uploaded through this connector as '${this.client.postAsName}'.`,
-      );
+      const what = {
+        message: "edit or delete messages posted",
+        file: "delete files uploaded",
+        reaction: "remove reactions added",
+        scheduled: "change scheduled messages created",
+      }[kind];
+      throw new GuardError(`You can only ${what} through this connector as '${this.client.postAsName}'.`);
     }
     return this.assertChannelId(channelId);
   }
@@ -289,20 +302,16 @@ export class ClientService {
     return this.channelHeader(ch) + (await this.render(ch.id, [msg]));
   }
 
-  async searchMessages(a: { channel?: string; query: string; since?: string; from?: string }) {
-    const ch = this.resolveChannel(a.channel);
-    const tz = this.client.timezone;
-    const words = a.query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (words.length === 0) throw new GuardError("Give at least one search word.");
-    const fromQ = a.from?.trim().replace(/^@/, "").toLowerCase() || null;
-    const oldest = parseTimeInput(a.since || "90d", tz);
-    const start = Date.now();
-    const deadline = start + this.limits.searchBudgetMs;
+  /**
+   * Reads one of the client's channels from `oldest` on: top-level messages plus thread replies
+   * (from the cache where a thread hasn't changed), within the time and call budget.
+   */
+  private async scanChannel(ch: ClientChannel, oldest: number, parentsOldest = oldest): Promise<Scan> {
+    const deadline = Date.now() + this.limits.searchBudgetMs;
     const callsAtStart = this.slack.calls;
     const outOfBudget = () =>
       Date.now() > deadline || this.slack.calls - callsAtStart >= this.limits.searchMaxCalls;
     const cutReasons: string[] = [];
-
     // 1. top-level messages in the window
     const top: SlackMessage[] = [];
     let cursor: string | undefined;
@@ -313,7 +322,7 @@ export class ClientService {
       }
       const r = await this.slack.call(
         "conversations.history",
-        { channel: ch.id, oldest, limit: 200, cursor },
+        { channel: ch.id, oldest: parentsOldest, limit: 200, cursor },
         { deadline },
       );
       top.push(...(r.messages as SlackMessage[]).filter((m) => !m.thread_ts || m.thread_ts === m.ts));
@@ -365,8 +374,43 @@ export class ClientService {
       }
     }
 
-    // 3. filter
-    const all = [...top, ...replies.filter((m) => Number(m.ts) >= oldest)];
+    return {
+      deadline,
+      top,
+      all: [...top.filter((m) => Number(m.ts) >= oldest), ...replies.filter((m) => Number(m.ts) >= oldest)],
+      threads: threads.length,
+      scanned,
+      fromCache,
+      skipped,
+      cutReasons,
+    };
+  }
+
+  private scanSummary(scan: Scan, oldest: number): string {
+    return (
+      `Searched ${scan.top.length} messages and replies in ${scan.scanned} of ${scan.threads} threads since ` +
+      `${isoInTz(oldest, this.client.timezone).slice(0, 10)} (${scan.fromCache} threads from cache` +
+      `${scan.skipped ? `, ${scan.skipped} deleted during the scan` : ""}).`
+    );
+  }
+
+  private static cutNote(scan: Scan): string {
+    return scan.cutReasons.length
+      ? `\nCUT OFF: ${scan.cutReasons.join("; ")}. Results may be incomplete; narrow 'since' or search again (finished threads are cached).`
+      : "";
+  }
+
+  async searchMessages(a: { channel?: string; query: string; since?: string; from?: string }) {
+    const ch = this.resolveChannel(a.channel);
+    const tz = this.client.timezone;
+    const words = a.query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) throw new GuardError("Give at least one search word.");
+    const fromQ = a.from?.trim().replace(/^@/, "").toLowerCase() || null;
+    const oldest = parseTimeInput(a.since || "90d", tz);
+    const scan = await this.scanChannel(ch, oldest);
+    const { all, deadline } = scan;
+
+    // filter
     const haystack = (m: SlackMessage, names: Map<string, string>) =>
       [
         renderSlackText(m.text ?? "", names),
@@ -389,10 +433,9 @@ export class ClientService {
     const shown = hits.slice(0, 40);
 
     const summary =
-      `Searched ${top.length} messages and replies in ${scanned} of ${threads.length} threads since ` +
-      `${isoInTz(oldest, tz).slice(0, 10)} (${fromCache} threads from cache${skipped ? `, ${skipped} deleted during the scan` : ""}). ` +
+      `${this.scanSummary(scan, oldest)} ` +
       `${hits.length} match${hits.length === 1 ? "" : "es"}${hits.length > shown.length ? `, showing the newest ${shown.length}` : ""}.` +
-      (cutReasons.length ? `\nCUT OFF: ${cutReasons.join("; ")}. Results may be incomplete; narrow 'since' or search again (finished threads are cached).` : "");
+      ClientService.cutNote(scan);
     const body = shown.map((m) => formatMessage(m, ctx, {})).join("\n\n");
     return `${this.channelHeader(ch)}${summary}${body ? `\n\n${body}` : ""}`;
   }
@@ -601,6 +644,281 @@ export class ClientService {
     const lines = people.map((p) => `${p.name}${p.title ? ` — ${p.title}` : ""}${p.isBot ? " [bot]" : ""}`);
     return `${this.channelHeader(ch)}${people.length} members:\n${lines.join("\n")}`;
   }
+
+  // ---------- activity ----------
+
+  /** Newest activity first: new top-level posts and threads with new replies (even if started long ago). */
+  async recentActivity(a: { channel?: string; since?: string }) {
+    const ch = this.resolveChannel(a.channel);
+    const tz = this.client.timezone;
+    const since = parseTimeInput(a.since || "24h", tz);
+    const parentsOldest = Math.min(since, Math.floor(Date.now() / 1000) - 90 * 86400);
+    const deadline = Date.now() + this.limits.searchBudgetMs;
+    const callsAtStart = this.slack.calls;
+    const top: SlackMessage[] = [];
+    let cursor: string | undefined;
+    let cut = false;
+    do {
+      if (
+        Date.now() > deadline ||
+        this.slack.calls - callsAtStart >= this.limits.searchMaxCalls ||
+        top.length >= this.limits.searchMaxMessages
+      ) {
+        cut = true;
+        break;
+      }
+      let r: any;
+      try {
+        r = await this.slack.call(
+          "conversations.history",
+          { channel: ch.id, oldest: parentsOldest, limit: 200, cursor },
+          { deadline },
+        );
+      } catch (e) {
+        if (e instanceof SlackError && e.code === "ratelimited") {
+          cut = true;
+          break;
+        }
+        throw e;
+      }
+      top.push(...(r.messages as SlackMessage[]).filter((m) => !m.thread_ts || m.thread_ts === m.ts));
+      cursor = r.response_metadata?.next_cursor || undefined;
+    } while (cursor);
+    const lastActivity = (m: SlackMessage) => Math.max(Number(m.ts), Number(m.latest_reply ?? 0));
+    const active = top.filter((m) => lastActivity(m) >= since).sort((x, y) => lastActivity(y) - lastActivity(x));
+    const shown = active.slice(0, 50);
+    const head =
+      `${active.length} conversation${active.length === 1 ? "" : "s"} active since ${isoInTz(since, tz)} ` +
+      `(new posts, and threads started in the last 90 days that got new replies; newest activity first` +
+      `${active.length > shown.length ? `; showing ${shown.length}` : ""}). Use read_thread to see the replies.` +
+      (cut ? "\nCUT OFF: stopped reading history early (time, call or rate limit); threads started longer ago may be missing." : "");
+    const ctx = await this.renderCtx(ch.id, shown);
+    return `${this.channelHeader(ch)}${head}${shown.length ? "\n\n" + shown.map((m) => formatMessage(m, ctx)).join("\n\n") : ""}`;
+  }
+
+  /** Messages and thread replies that @-mention the client. */
+  async myMentions(a: { channel?: string; since?: string }) {
+    const uid = this.client.clientUserId;
+    if (!uid) throw new GuardError("This connector doesn't know your Slack user, so it can't find your mentions.");
+    const ch = this.resolveChannel(a.channel);
+    const oldest = parseTimeInput(a.since || "7d", this.client.timezone);
+    const scan = await this.scanChannel(ch, oldest, Math.min(oldest, Math.floor(Date.now() / 1000) - 90 * 86400));
+    const hits = scan.all
+      .filter((m) => (m.text ?? "").includes(`<@${uid}>`) || (m.text ?? "").includes(`<@${uid}|`))
+      .sort((x, y) => Number(y.ts) - Number(x.ts));
+    const shown = hits.slice(0, 40);
+    const ctx = await this.renderCtx(ch.id, shown, Math.max(scan.deadline, Date.now() + 3000));
+    const head =
+      `${hits.length} mention${hits.length === 1 ? "" : "s"} of ${this.client.name} since ${isoInTz(oldest, this.client.timezone)}` +
+      `${hits.length > shown.length ? `, showing the newest ${shown.length}` : ""}. ${this.scanSummary(scan, oldest)}` +
+      ClientService.cutNote(scan);
+    return `${this.channelHeader(ch)}${head}${shown.length ? "\n\n" + shown.map((m) => formatMessage(m, ctx)).join("\n\n") : ""}`;
+  }
+
+  // ---------- pins & bookmarks ----------
+
+  async listPins(a: { channel?: string }) {
+    const ch = this.resolveChannel(a.channel);
+    const r = await this.slack.call("pins.list", { channel: ch.id });
+    const items = ((r.items ?? []) as any[]).filter((i) => !i.channel || i.channel === ch.id);
+    const msgs = items.filter((i) => i.type === "message" && i.message).map((i) => i.message as SlackMessage);
+    const files = items.filter((i) => i.type === "file" && i.file).map((i) => i.file);
+    if (!msgs.length && !files.length) return `${this.channelHeader(ch)}Nothing is pinned.`;
+    const parts: string[] = [`${msgs.length + files.length} pinned item${msgs.length + files.length === 1 ? "" : "s"}:`];
+    if (msgs.length) parts.push(await this.render(ch.id, msgs));
+    for (const f of files) parts.push(`file: ${f.name ?? f.title} (${f.id})${f.permalink ? `\n${f.permalink}` : ""}`);
+    return this.channelHeader(ch) + parts.join("\n\n");
+  }
+
+  async listBookmarks(a: { channel?: string }) {
+    const ch = this.resolveChannel(a.channel);
+    const r = await this.slack.call("bookmarks.list", { channel_id: ch.id });
+    const marks = ((r.bookmarks ?? []) as any[]).filter((b) => !b.channel_id || b.channel_id === ch.id);
+    if (!marks.length) return `${this.channelHeader(ch)}No bookmarks.`;
+    const lines = marks.map((b) => `${b.emoji ? `${b.emoji} ` : ""}${b.title ?? "(untitled)"}${b.link ? ` — ${b.link}` : ""}`);
+    return `${this.channelHeader(ch)}${marks.length} bookmark${marks.length === 1 ? "" : "s"}:\n${lines.join("\n")}`;
+  }
+
+  // ---------- reactions ----------
+
+  /** The channel and ts of a message given by permalink, or by ts in the client's channel. */
+  private async targetMessage(a: { channel?: string; ts?: string; permalink?: string }): Promise<{ ch: ClientChannel; ts: string }> {
+    let ch: ClientChannel;
+    let ts: string;
+    let threadTs: string | null = null;
+    if (a.permalink) {
+      const p = parsePermalink(a.permalink);
+      if (!p) throw new GuardError("That doesn't look like a Slack message link.");
+      ch = this.assertChannelId(p.channelId);
+      ts = p.ts;
+      threadTs = p.threadTs;
+    } else if (a.ts) {
+      ch = this.resolveChannel(a.channel);
+      ts = this.assertTs(a.ts);
+    } else {
+      throw new GuardError("Give ts or permalink.");
+    }
+    // Confirm the message really is in this channel before touching it.
+    let found = false;
+    if (!threadTs || threadTs === ts) {
+      const r = await this.slack.call("conversations.history", { channel: ch.id, oldest: ts, latest: ts, inclusive: true, limit: 1 });
+      found = (r.messages as SlackMessage[]).some((m) => m.ts === ts);
+    }
+    if (!found) {
+      try {
+        const r = await this.slack.call("conversations.replies", { channel: ch.id, ts: threadTs ?? ts, oldest: ts, latest: ts, inclusive: true, limit: 10 });
+        found = (r.messages as SlackMessage[]).some((m) => m.ts === ts);
+      } catch (e) {
+        if (!(e instanceof SlackError && (e.code === "thread_not_found" || e.code === "message_not_found"))) throw e;
+      }
+    }
+    if (!found) throw new GuardError("No message with that ts in your channel.");
+    return { ch, ts };
+  }
+
+  async addReaction(a: { channel?: string; ts?: string; permalink?: string; emoji: string }) {
+    const name = emojiName(a.emoji);
+    const { ch, ts } = await this.targetMessage(a);
+    const id = `${ts}:${name}`;
+    try {
+      await this.slack.call("reactions.add", { channel: ch.id, timestamp: ts, name });
+    } catch (e) {
+      if (!(e instanceof SlackError && e.code === "already_reacted")) throw e;
+      // The app's reaction is already there. Only treat it as ours if we recorded it ourselves;
+      // never take over a reaction the app added for someone else.
+      const ours = (await this.deps.store.findPosted(this.client.id, "reaction", id)).includes(ch.id);
+      return ours
+        ? `Already reacted :${name}: to ${ts}.`
+        : `:${name}: is already on that message from the connector app (not added by you, so it can't be removed here).`;
+    }
+    await this.deps.store.recordPosted(this.client.id, ch.id, "reaction", id);
+    return `Reacted :${name}: to ${ts}.`;
+  }
+
+  async removeReaction(a: { channel?: string; ts?: string; permalink?: string; emoji: string }) {
+    const name = emojiName(a.emoji);
+    let ts: string;
+    let channelName = a.channel;
+    if (a.permalink) {
+      const p = parsePermalink(a.permalink);
+      if (!p) throw new GuardError("That doesn't look like a Slack message link.");
+      channelName = this.assertChannelId(p.channelId).name;
+      ts = p.ts;
+    } else if (a.ts) {
+      ts = this.assertTs(a.ts);
+    } else {
+      throw new GuardError("Give ts or permalink.");
+    }
+    const ch = await this.assertOwnPost("reaction", `${ts}:${name}`, channelName);
+    try {
+      await this.slack.call("reactions.remove", { channel: ch.id, timestamp: ts, name });
+    } catch (e) {
+      if (!(e instanceof SlackError && (e.code === "no_reaction" || e.code === "message_not_found"))) throw e;
+    }
+    await this.deps.store.forgetPosted(this.client.id, ch.id, "reaction", `${ts}:${name}`);
+    return `Removed :${name}: from ${ts}.`;
+  }
+
+  // ---------- scheduled messages ----------
+
+  async scheduleMessage(a: { channel?: string; text: string; post_at: string; thread_ts?: string; also_send_to_channel?: boolean }) {
+    const ch = this.resolveChannel(a.channel);
+    if (!a.text.trim()) throw new GuardError("The message text is empty.");
+    const postAt = parseTimeInput(a.post_at, this.client.timezone);
+    const now = Math.floor(Date.now() / 1000);
+    if (postAt < now + 60) throw new GuardError("post_at must be at least a minute in the future.");
+    if (postAt > now + 120 * 86400) throw new GuardError("Slack can only schedule up to 120 days ahead.");
+    let threadTs: string | undefined;
+    if (a.thread_ts) {
+      const parent = await this.threadParent(ch.id, this.assertTs(a.thread_ts, "thread_ts"));
+      threadTs = parent.thread_ts ?? parent.ts;
+    }
+    // Slack doesn't apply a custom name to scheduled messages, so say who it's from in the text.
+    const text = `*${this.client.postAsName}:* ${await this.toSlackText(ch.id, a.text)}`;
+    const r = await this.slack.call("chat.scheduleMessage", {
+      channel: ch.id,
+      text,
+      post_at: postAt,
+      thread_ts: threadTs,
+      reply_broadcast: threadTs && a.also_send_to_channel ? true : undefined,
+    });
+    await this.deps.store.recordPosted(this.client.id, ch.id, "scheduled", `${r.scheduled_message_id}@${r.post_at ?? postAt}`);
+    return (
+      `Scheduled for ${isoInTz(r.post_at ?? postAt, this.client.timezone)}${threadTs ? " in the thread" : ""} ` +
+      `(id ${r.scheduled_message_id}). It will post under the app's name, starting "${this.client.postAsName}:". ` +
+      `Until then it can be cancelled with delete_scheduled_message; once posted it can't be edited here.`
+    );
+  }
+
+  async listScheduledMessages(a: { channel?: string }) {
+    const ch = this.resolveChannel(a.channel);
+    const records = (await this.deps.store.listPosted(this.client.id, ch.id, "scheduled")).map(parseScheduledRecord);
+    const mine = new Set(records.map((x) => x.id));
+    if (mine.size === 0) return `${this.channelHeader(ch)}No scheduled messages.`;
+    const pending: any[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await this.slack.call("chat.scheduledMessages.list", { channel: ch.id, limit: 100, cursor });
+      pending.push(...((r.scheduled_messages ?? []) as any[]).filter((m) => m.channel_id === ch.id && mine.has(m.id)));
+      cursor = r.response_metadata?.next_cursor || undefined;
+    } while (cursor);
+    // Drop records only once their send time is well past and Slack no longer lists them as pending
+    // (a fresh one may not be listed yet, and we must not lose the ability to cancel it).
+    const live = new Set(pending.map((m) => m.id));
+    const now = Math.floor(Date.now() / 1000);
+    for (const rec of records) {
+      if (!live.has(rec.id) && rec.postAt !== null && rec.postAt < now - 300) {
+        await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", rec.raw);
+      }
+    }
+    if (!pending.length) return `${this.channelHeader(ch)}No scheduled messages.`;
+    pending.sort((x, y) => x.post_at - y.post_at);
+    const names = new Map<string, string>();
+    const lines = pending.map((m) => `${isoInTz(m.post_at, this.client.timezone)} · id ${m.id}\n${renderSlackText(m.text ?? "", names)}`);
+    return `${this.channelHeader(ch)}${pending.length} scheduled:\n\n${lines.join("\n\n")}`;
+  }
+
+  async deleteScheduledMessage(a: { channel?: string; scheduled_message_id: string }) {
+    const id = a.scheduled_message_id.trim();
+    if (!/^Q[A-Z0-9]{6,}$/.test(id)) throw new GuardError(`Invalid scheduled message id "${a.scheduled_message_id}".`);
+    const candidates = a.channel ? [this.resolveChannel(a.channel)] : this.client.channels;
+    let found: { ch: ClientChannel; raw: string } | null = null;
+    for (const c of candidates) {
+      const rec = (await this.deps.store.listPosted(this.client.id, c.id, "scheduled")).map(parseScheduledRecord).find((x) => x.id === id);
+      if (rec) {
+        found = { ch: c, raw: rec.raw };
+        break;
+      }
+    }
+    if (!found) {
+      throw new GuardError(`You can only change scheduled messages created through this connector as '${this.client.postAsName}'.`);
+    }
+    const { ch, raw } = found;
+    try {
+      await this.slack.call("chat.deleteScheduledMessage", { channel: ch.id, scheduled_message_id: id });
+    } catch (e) {
+      if (!(e instanceof SlackError && e.code === "invalid_scheduled_message_id")) throw e;
+      await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", raw);
+      return `Scheduled message ${id} was already sent or cancelled.`;
+    }
+    await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", raw);
+    return `Cancelled scheduled message ${id}.`;
+  }
+}
+
+/** posted_items stores scheduled messages as "<scheduled_message_id>@<post_at>". */
+function parseScheduledRecord(raw: string): { raw: string; id: string; postAt: number | null } {
+  const [id, at] = raw.split("@");
+  return { raw, id: id!, postAt: at && /^\d+$/.test(at) ? Number(at) : null };
+}
+
+/** ":white_check_mark:" or "white_check_mark" -> "white_check_mark" */
+export function emojiName(input: string): string {
+  const name = input.trim().replace(/^:|:$/g, "").toLowerCase();
+  if (!/^[a-z0-9_+'-]{1,100}(::skin-tone-[2-6])?$/.test(name)) {
+    throw new GuardError(`"${input}" isn't an emoji name. Use a name like white_check_mark or eyes.`);
+  }
+  return name;
 }
 
 /** Replace "@Name" (longest names first) with <@U…> for the given people. Exported for tests. */

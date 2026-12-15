@@ -34,6 +34,12 @@ const FRIENDLY: Record<string, string> = {
   invalid_ts_oldest: "Invalid 'since' time.",
   invalid_cursor: "That cursor is invalid or has expired. Start again without a cursor.",
   user_not_found: "Slack can't find that user.",
+  invalid_name: "Slack doesn't know that emoji.",
+  too_many_reactions: "That message has too many reactions.",
+  time_in_past: "That time is in the past.",
+  time_too_far: "Slack can only schedule up to 120 days ahead.",
+  invalid_scheduled_message_id: "No scheduled message with that id (it may have been sent already).",
+  restricted_too_many: "Slack won't allow more scheduled messages right now.",
 };
 
 export function friendlySlackError(code: string, needed?: string): SlackError {

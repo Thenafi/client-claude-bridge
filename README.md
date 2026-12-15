@@ -32,7 +32,7 @@ never left to the client:
 | Permalinks, `ts` and threads are checked against the guest's channels before Slack is asked | `assertChannelId`, `threadParent` |
 | A file's shares must include the guest's channel before it's read or deleted | `guardedFileInfo`, `deleteFile` |
 | Text from other channels that was **quoted into** a guest's channel (link unfurls, forwarded messages) is hidden | `visibleAttachments` |
-| Edit/delete only what this guest posted (recorded per channel in `posted_items`) | `assertOwnPost` |
+| Edit/delete/un-react/cancel only what this guest created (recorded per channel in `posted_items`) | `assertOwnPost` |
 | People: only name, title and bot flag ever leave the server (no email, phone, …) | `personFromSlackUser` |
 | URLs and headers are never logged, and error logs carry only error names | `src/app.ts`, `src/tools.ts` |
 
@@ -52,9 +52,15 @@ names only the guest's channel and that quoted content from elsewhere never come
 | `list_files(since?, type?)` / `read_file(file_id)` | Images come back as images (≤5 MB, resized). PDF, text and CSV come back as text |
 | `upload_file(filename, text_content \| base64_content, …)` / `delete_file(file_id)` | ≤10 MB. Delete works on own uploads only |
 | `list_members()` | Name, title, bot flag |
+| `recent_activity(since=24h)` | New posts **and** older threads with new replies (threads started up to 90 days ago), newest activity first |
+| `my_mentions(since=7d)` | Messages and thread replies that @-mention the guest |
+| `list_pins()` / `list_bookmarks()` | The channel's pinned items and bookmarked links |
+| `add_reaction(ts \| permalink, emoji)` / `remove_reaction(…)` | E.g. ✅ "seen". Remove works on own reactions only. Reactions show the app's name |
+| `schedule_message(text, post_at, thread_ts?)` | 1 min to 120 days ahead. Slack doesn't apply custom names to scheduled posts, so the text starts with "*Name's Claude:*" |
+| `list_scheduled_messages()` / `delete_scheduled_message(id)` | Own scheduled messages only, before they're sent |
 
 Messages are compact text: ISO 8601 time in the guest's timezone, author (bots marked),
-text with `<@U…>` turned into `@Name`, reply count, files, and permalink. Read tools carry
+text with `<@U…>` turned into `@Name`, reply count and when the thread was last active, files, and permalink. Read tools carry
 `readOnlyHint`; deletes carry `destructiveHint`.
 
 Each guest gets server instructions built from their record: whose channel it is,
