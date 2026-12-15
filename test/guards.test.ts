@@ -174,9 +174,31 @@ describe("people: names only", () => {
     const { svc, slack } = await makeService();
     slack.handlers["conversations.members"] = () => ({ ok: true, members: ["U0PATDOE01", "USTAFF1", "UBOT"] });
     const out = await svc.listMembers({});
-    expect(out).toContain("Pat Doe — Owner");
-    expect(out).toContain("OpsBot [bot]");
+    expect(out).toContain("Client (the person you're assisting): Pat Doe — Owner");
+    expect(out).toMatch(/Team \(1\):\nSam — Ops/);
+    expect(out).toMatch(/Bots and apps \(1\):\nOpsBot/);
     expect(out).not.toMatch(/@example\.com|555/);
+  });
+  it("labels the client, other guests, bots and this connector's own posts", async () => {
+    const { svc, slack } = await makeService();
+    slack.handlers["users.info"] = (p) => ({
+      ok: true,
+      user: p.user === "UGUEST1" ? { id: "UGUEST1", is_restricted: true, profile: { display_name: "Gail" } } : { id: p.user, profile: { display_name: p.user === "U0PATDOE01" ? "Pat Doe" : "Sam" } },
+    });
+    slack.handlers["conversations.history"] = () => ({
+      ok: true,
+      messages: [
+        { ts: "1734260004.000000", user: "U0PATDOE01", text: "from the client" },
+        { ts: "1734260003.000000", user: "USTAFF1", text: "from staff" },
+        { ts: "1734260002.000000", user: "UGUEST1", text: "from another guest" },
+        { ts: "1734260001.000000", bot_id: "BAPP", username: "Pat's Claude", text: "from the connector" },
+      ],
+    });
+    const out = await svc.readMessages({});
+    expect(out).toContain("Pat Doe [client]\nfrom the client");
+    expect(out).toMatch(/· Sam\nfrom staff/);
+    expect(out).toContain("Gail [guest]\nfrom another guest");
+    expect(out).toContain("Pat's Claude [bot, posted through this connector]\nfrom the connector");
   });
   it("messages show names, not profile data", async () => {
     const { svc, slack } = await makeService();
@@ -199,19 +221,21 @@ describe("people: names only", () => {
 });
 
 describe("send_message mentions", () => {
-  it("turns @Name for channel members into real mentions and escapes control chars", async () => {
+  it("posts standard markdown, turns @Name for channel members into real mentions, defuses control sequences", async () => {
     const { svc, slack } = await makeService();
     slack.handlers["conversations.members"] = () => ({ ok: true, members: ["U0PATDOE01", "USTAFF1"] });
     slack.handlers["chat.postMessage"] = () => ({ ok: true, ts: "1734260000.123456" });
-    await svc.sendMessage({ text: "@Sam can you check <this> & @pat doe? cc @Nobody" });
-    expect(slack.callsTo("chat.postMessage")[0]!.params.text).toBe(
-      "<@USTAFF1> can you check &lt;this&gt; &amp; <@U0PATDOE01>? cc @Nobody",
+    await svc.sendMessage({ text: "**@Sam** can you check <this> & @pat doe? cc @Nobody <!channel> <@U0OTHER01> @here" });
+    const p = slack.callsTo("chat.postMessage")[0]!.params;
+    expect(p.text).toBeUndefined();
+    expect(p.markdown_text).toBe(
+      "**<@USTAFF1>** can you check <this> & <@U0PATDOE01>? cc @Nobody <\u200b!channel> <\u200b@U0OTHER01> @\u200bhere",
     );
   });
   it("mentionize prefers longer names", () => {
     const people = [
-      { id: "U1", name: "Pat", title: "", isBot: false, deleted: false },
-      { id: "U2", name: "Pat Doe", title: "", isBot: false, deleted: false },
+      { id: "U1", name: "Pat", title: "", isBot: false, isGuest: false, deleted: false },
+      { id: "U2", name: "Pat Doe", title: "", isBot: false, isGuest: false, deleted: false },
     ];
     expect(mentionize("hi @Pat Doe and @Pat", people)).toBe("hi <@U2> and <@U1>");
   });

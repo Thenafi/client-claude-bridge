@@ -47,16 +47,16 @@ names only the guest's channel and that quoted content from elsewhere never come
 | `read_thread(thread_ts \| permalink, cursor?)` | Parent + replies, 100 per page |
 | `get_message(permalink)` | Both `/p<ts>` and `?thread_ts=` link forms |
 | `search_messages(query, since=90d, from?)` | Bots can't use Slack search, so this scans history and threads live (capped at about 25 s / 400 calls, and says when it was cut off). Thread replies are cached in memory |
-| `send_message(text, thread_ts?, also_send_to_channel=false)` | Posts under the guest's `post_as_name`. `@Name` becomes a real mention |
+| `send_message(text, thread_ts?, also_send_to_channel=false)` | Posts under the guest's `post_as_name`. Text is standard Markdown (sent as Slack's `markdown_text`, like Slack's own MCP server). `@Full Name` becomes a real mention; hand-typed `<!channel>`, `<@U…>` and `@here` are defused |
 | `edit_message(ts, text)` / `delete_message(ts)` | Own posts only |
 | `list_files(since?, type?)` / `read_file(file_id)` | Images come back as images (≤5 MB, resized). PDF, text and CSV come back as text |
 | `upload_file(filename, text_content \| base64_content, …)` / `delete_file(file_id)` | ≤10 MB. Delete works on own uploads only |
-| `list_members()` | Name, title, bot flag |
+| `list_members()` | Who's who: the client, the team (with titles), other guests, bots. Names and titles only |
 | `recent_activity(since=24h)` | New posts **and** older threads with new replies (threads started up to 90 days ago), newest activity first |
 | `my_mentions(since=7d)` | Messages and thread replies that @-mention the guest |
 | `list_pins()` / `list_bookmarks()` | The channel's pinned items and bookmarked links |
 | `add_reaction(ts \| permalink, emoji)` / `remove_reaction(…)` | E.g. ✅ "seen". Remove works on own reactions only. Reactions show the app's name |
-| `schedule_message(text, post_at, thread_ts?)` | 1 min to 120 days ahead. Slack doesn't apply custom names to scheduled posts, so the text starts with "*Name's Claude:*" |
+| `schedule_message(text, post_at, thread_ts?)` | 2 min to 120 days ahead. Slack doesn't apply custom names to scheduled posts, so the text starts with "*Name's Claude:*" |
 | `list_scheduled_messages()` / `delete_scheduled_message(id)` | Own scheduled messages only, before they're sent |
 
 Messages are compact text: ISO 8601 time in the guest's timezone, author (bots marked),
@@ -66,6 +66,18 @@ text with `<@U…>` turned into `@Name`, reply count and when the thread was las
 Each guest gets server instructions built from their record: whose channel it is,
 the name their posts appear under, their own context notes, and "show the exact text and
 get an OK before posting, editing or deleting".
+
+In results, the client's own messages are marked `[client]`, this connector's posts `[bot, posted through this connector]`, other apps `[bot]` and other guest accounts `[guest]`.
+
+## MCP spec conformance (2025-11-25)
+
+Streamable HTTP, stateless, JSON responses, tools only. `test/spec.test.ts` covers it:
+
+- `Origin` is validated: requests without one (server-to-server) pass; a present, unlisted origin gets 403. Default list: claude.ai, claude.com and their subdomains, and anthropic.com subdomains (`ALLOWED_ORIGINS` overrides, comma-separated; `https://*.example.com` allowed).
+- GET is 405 (no SSE stream); notifications get 202; an unsupported `MCP-Protocol-Version` gets 400; version negotiation and JSON-RPC handling come from the official SDK.
+- Tool calls are rate-limited per client (`TOOL_CALLS_PER_MINUTE`, default 60); over the limit, the call returns a tool error Claude can relay.
+- Tool failures are returned as results with `isError: true`.
+- Authorization is the spec's optional part: this server uses a key (path or Bearer) instead of OAuth, which the spec permits.
 
 ## Setup
 

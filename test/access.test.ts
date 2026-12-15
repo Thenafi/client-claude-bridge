@@ -122,7 +122,7 @@ describe("scheduled messages", () => {
     await expect(svc.scheduleMessage({ text: "x", post_at: String(NOW + 200 * 86400) })).rejects.toThrow(/120 days/);
     const out = await svc.scheduleMessage({ text: "reminder", post_at: String(NOW + 3600) });
     expect(out).toContain("Q0SCHED001");
-    expect(slack.callsTo("chat.scheduleMessage")[0]!.params).toMatchObject({ channel: MINE, text: "*Pat's Claude:* reminder" });
+    expect(slack.callsTo("chat.scheduleMessage")[0]!.params).toMatchObject({ channel: MINE, markdown_text: "**Pat's Claude:** reminder" });
 
     const list = await svc.listScheduledMessages({});
     expect(list).toContain("Q0SCHED001");

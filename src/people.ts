@@ -9,6 +9,8 @@ export interface Person {
   name: string;
   title: string;
   isBot: boolean;
+  /** Slack guest account (single- or multi-channel guest), e.g. the client. */
+  isGuest: boolean;
   deleted: boolean;
 }
 
@@ -24,6 +26,7 @@ export function personFromSlackUser(u: any): Person {
     name,
     title: p.title ? String(p.title) : "",
     isBot: Boolean(u?.is_bot) || u?.id === "USLACKBOT",
+    isGuest: Boolean(u?.is_restricted || u?.is_ultra_restricted),
     deleted: Boolean(u?.deleted),
   };
 }
@@ -39,7 +42,7 @@ export class Directory {
   async user(slack: SlackApi, id: string, deadline?: number): Promise<Person> {
     const hit = this.users.get(id);
     if (hit && Date.now() - hit.at < TTL_MS) return hit.person;
-    const fallback = { id, name: id, title: "", isBot: false, deleted: false };
+    const fallback: Person = { id, name: id, title: "", isBot: false, isGuest: false, deleted: false };
     if (deadline !== undefined && Date.now() > deadline) return fallback;
     try {
       const r = await slack.call("users.info", { user: id }, { deadline });

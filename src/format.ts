@@ -57,6 +57,12 @@ export interface RenderContext {
   botUsers: Set<string>;
   /** bot_id -> name, for bot messages without a username */
   botNames: Map<string, string>;
+  /** The client's own Slack user: their messages are marked [client]. */
+  clientUserId?: string | null;
+  /** The name this connector posts under: those posts are marked as coming from this connector. */
+  connectorName?: string;
+  /** Guest accounts other than the client. */
+  guestUsers?: Set<string>;
 }
 
 /** All user ids a message mentions or is authored by, so names can be fetched in one go. */
@@ -103,11 +109,13 @@ function blocksText(blocks: any[] | undefined): string {
 export function authorOf(m: SlackMessage, ctx: RenderContext): string {
   if (m.bot_id || m.subtype === "bot_message") {
     const name = m.username || m.bot_profile?.name || (m.bot_id ? ctx.botNames.get(m.bot_id) : undefined) || "bot";
-    return `${name} [bot]`;
+    return ctx.connectorName && m.username === ctx.connectorName ? `${name} [bot, posted through this connector]` : `${name} [bot]`;
   }
   if (m.user) {
     const name = ctx.userNames.get(m.user) ?? m.user;
-    return ctx.botUsers.has(m.user) ? `${name} [bot]` : name;
+    if (ctx.clientUserId && m.user === ctx.clientUserId) return `${name} [client]`;
+    if (ctx.botUsers.has(m.user)) return `${name} [bot]`;
+    return ctx.guestUsers?.has(m.user) ? `${name} [guest]` : name;
   }
   return "unknown";
 }

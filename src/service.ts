@@ -208,6 +208,9 @@ export class ClientService {
       userNames: new Map([...people].map(([id, p]) => [id, p.name])),
       botUsers: new Set([...people].filter(([, p]) => p.isBot).map(([id]) => id)),
       botNames,
+      clientUserId: this.client.clientUserId,
+      connectorName: this.client.postAsName,
+      guestUsers: new Set([...people].filter(([, p]) => p.isGuest && !p.isBot).map(([id]) => id)),
     };
   }
 
@@ -460,7 +463,19 @@ export class ClientService {
     return out;
   }
 
-  /** Escape Slack control characters and turn "@Name" for channel members into real mentions. */
+  /**
+   * For Slack's markdown_text (standard Markdown). Defuses Slack control sequences typed by hand
+   * (<!channel>, <@U…>, <#C…>, @here/@channel/@everyone), then turns "@Full Name" for channel
+   * members into real mentions.
+   */
+  async toMarkdown(channelId: string, text: string): Promise<string> {
+    const out = defuseSlackControls(text);
+    if (!out.includes("@")) return out;
+    const members = await this.deps.directory.channelMembers(this.slack, channelId);
+    return mentionize(out, members);
+  }
+
+  /** Escape Slack control characters and turn "@Name" for channel members into real mentions (mrkdwn text). */
   async toSlackText(channelId: string, text: string): Promise<string> {
     let out = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     if (!out.includes("@")) return out;
@@ -478,7 +493,7 @@ export class ClientService {
     }
     const r = await this.slack.call("chat.postMessage", {
       channel: ch.id,
-      text: await this.toSlackText(ch.id, a.text),
+      markdown_text: await this.toMarkdown(ch.id, a.text),
       thread_ts: threadTs,
       reply_broadcast: threadTs && a.also_send_to_channel ? true : undefined,
       username: this.client.postAsName,
@@ -493,7 +508,7 @@ export class ClientService {
     const ts = this.assertTs(a.ts);
     const ch = await this.assertOwnPost("message", ts, a.channel);
     if (!a.text.trim()) throw new GuardError("The new text is empty. Use delete_message to remove a message.");
-    await this.slack.call("chat.update", { channel: ch.id, ts, text: await this.toSlackText(ch.id, a.text) });
+    await this.slack.call("chat.update", { channel: ch.id, ts, markdown_text: await this.toMarkdown(ch.id, a.text) });
     return `Edited message ${ts}.`;
   }
 
@@ -649,9 +664,22 @@ export class ClientService {
   async listMembers(a: { channel?: string }) {
     const ch = this.resolveChannel(a.channel);
     const people = await this.deps.directory.channelMembers(this.slack, ch.id);
-    people.sort((x, y) => Number(x.isBot) - Number(y.isBot) || x.name.localeCompare(y.name));
-    const lines = people.map((p) => `${p.name}${p.title ? ` — ${p.title}` : ""}${p.isBot ? " [bot]" : ""}`);
-    return `${this.channelHeader(ch)}${people.length} members:\n${lines.join("\n")}`;
+    people.sort((x, y) => x.name.localeCompare(y.name));
+    const line = (p: Person) => `${p.name}${p.title ? ` — ${p.title}` : ""}`;
+    const uid = this.client.clientUserId;
+    const client = people.filter((p) => p.id === uid);
+    const others = people.filter((p) => p.id !== uid);
+    const bots = others.filter((p) => p.isBot);
+    const guests = others.filter((p) => !p.isBot && p.isGuest);
+    const team = others.filter((p) => !p.isBot && !p.isGuest);
+    const sections = [
+      client.length ? `Client (the person you're assisting): ${client.map(line).join(", ")}` : `Client: ${this.client.name}`,
+      `Team (${team.length}):\n${team.map(line).join("\n") || "(none)"}`,
+      guests.length ? `Other guests (${guests.length}):\n${guests.map(line).join("\n")}` : "",
+      `Bots and apps (${bots.length}):\n${bots.map(line).join("\n") || "(none)"}` +
+        `\nPosts by '${this.client.postAsName}' come from this connector, on ${this.client.name}'s behalf.`,
+    ].filter(Boolean);
+    return `${this.channelHeader(ch)}${people.length} members.\n\n${sections.join("\n\n")}`;
   }
 
   // ---------- activity ----------
@@ -835,7 +863,7 @@ export class ClientService {
     if (!a.text.trim()) throw new GuardError("The message text is empty.");
     const postAt = parseTimeInput(a.post_at, this.client.timezone);
     const now = Math.floor(Date.now() / 1000);
-    if (postAt < now + 60) throw new GuardError("post_at must be at least a minute in the future.");
+    if (postAt < now + 120) throw new GuardError("post_at must be at least 2 minutes in the future.");
     if (postAt > now + 120 * 86400) throw new GuardError("Slack can only schedule up to 120 days ahead.");
     let threadTs: string | undefined;
     if (a.thread_ts) {
@@ -843,10 +871,10 @@ export class ClientService {
       threadTs = parent.thread_ts ?? parent.ts;
     }
     // Slack doesn't apply a custom name to scheduled messages, so say who it's from in the text.
-    const text = `*${this.client.postAsName}:* ${await this.toSlackText(ch.id, a.text)}`;
+    const text = `**${this.client.postAsName}:** ${await this.toMarkdown(ch.id, a.text)}`;
     const r = await this.slack.call("chat.scheduleMessage", {
       channel: ch.id,
-      text,
+      markdown_text: text,
       post_at: postAt,
       thread_ts: threadTs,
       reply_broadcast: threadTs && a.also_send_to_channel ? true : undefined,
@@ -913,6 +941,13 @@ export class ClientService {
     await this.deps.store.forgetPosted(this.client.id, ch.id, "scheduled", raw);
     return `Cancelled scheduled message ${id}.`;
   }
+}
+
+/** Stop hand-typed Slack control sequences from pinging the channel or mentioning arbitrary ids. */
+export function defuseSlackControls(text: string): string {
+  return text
+    .replace(/<([!@#])/g, "<\u200b$1")
+    .replace(/(^|[^\w])@(here|channel|everyone)\b/gi, "$1@\u200b$2");
 }
 
 /** posted_items stores scheduled messages as "<scheduled_message_id>@<post_at>". */

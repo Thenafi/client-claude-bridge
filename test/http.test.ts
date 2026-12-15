@@ -119,8 +119,12 @@ describe("instructions", () => {
     }, "Acme");
     expect(text).toBe(
       "This connector works in Pat Doe's Slack channel with the Acme team. Anything you post appears as " +
-        "'Pat's Claude', not from Pat Doe's own account. Ctx. Read the whole thread before saying something is " +
-        "unanswered, and cite permalinks. Show Pat Doe the exact text and get an OK before posting, editing or deleting.",
+        "'Pat's Claude', not from Pat Doe's own account; write as Pat Doe's assistant, never as Pat Doe. " +
+        "You are assisting Pat Doe: in results their own messages are marked [client], posts marked " +
+        "[bot, posted through this connector] were made here on their behalf, other [bot] posts are automated apps, " +
+        "and unmarked authors are team members. list_members shows who's who with job titles. Ctx. Read the whole " +
+        "thread before saying something is unanswered, and cite permalinks. Show Pat Doe the exact text and get an " +
+        "OK before posting, editing or deleting.",
     );
   });
 });

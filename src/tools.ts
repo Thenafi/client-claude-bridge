@@ -11,13 +11,24 @@ export function buildInstructions(c: ClientRecord, orgName?: string): string {
       ? ` It covers these channels: ${c.channels.map((ch) => `#${ch.name}`).join(", ")}; pass 'channel' to choose one.`
       : "";
   const context = c.contextText?.trim() ? ` ${c.contextText.trim()}` : "";
+  const who =
+    ` You are assisting ${c.name}: in results their own messages are marked [client], ` +
+    `posts marked [bot, posted through this connector] were made here on their behalf, other [bot] posts are automated apps, ` +
+    `and unmarked authors are team members. list_members shows who's who with job titles.`;
   return (
     `This connector works in ${c.name}'s Slack channel with the ${orgName?.trim() ? `${orgName.trim()} ` : ""}team.${chans} ` +
-    `Anything you post appears as '${c.postAsName}', not from ${c.name}'s own account.${context} ` +
+    `Anything you post appears as '${c.postAsName}', not from ${c.name}'s own account; write as ${c.name}'s assistant, never as ${c.name}.${who}${context} ` +
     `Read the whole thread before saying something is unanswered, and cite permalinks. ` +
     `Show ${c.name} the exact text and get an OK before posting, editing or deleting.`
   );
 }
+
+export const SERVER_VERSION = "1.1.0";
+
+/** Same conventions as Slack's own MCP server: standard Markdown in, converted by Slack. */
+const MARKDOWN =
+  "Message uses standard markdown (**bold**, _italic_, `code`, ~~strikethrough~~, lists, links, > quotes, code blocks, headings).";
+const MAX_TEXT = 12000;
 
 type Result = { content: Content[]; isError?: boolean };
 
@@ -40,7 +51,20 @@ const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint
 
 export function buildServer(client: ClientRecord, svc: ClientService, orgName?: string): McpServer {
   const server = new McpServer(
-    { name: "client-claude-bridge", version: "1.0.0" },
+    {
+      name: "client-claude-bridge",
+      title: "Client Claude Bridge",
+      version: SERVER_VERSION,
+      description: "Slack connector for one client's channel(s): read, search and post with guardrails.",
+      websiteUrl: "https://github.com/Thenafi/client-claude-bridge",
+      icons: [
+        {
+          src: "https://raw.githubusercontent.com/Thenafi/client-claude-bridge/main/assets/icon.png",
+          mimeType: "image/png",
+          sizes: ["1024x1024"],
+        },
+      ],
+    },
     { instructions: buildInstructions(client, orgName), capabilities: { tools: {} } },
   );
 
@@ -120,10 +144,13 @@ export function buildServer(client: ClientRecord, svc: ClientService, orgName?: 
     "send_message",
     {
       title: "Send a message",
-      description: `Post to the channel as '${client.postAsName}'. "@Name" for channel members becomes a real mention. Get ${client.name}'s OK on the exact text first.`,
+      description:
+        `Post a message to the channel, or reply in a thread with thread_ts, as '${client.postAsName}'. ${MARKDOWN} ` +
+        `Mention a channel member by writing @ and their full name (e.g. @${client.name}); @here/@channel are not allowed. ` +
+        `Up to ${MAX_TEXT} characters. Show ${client.name} the exact text and get their OK first.`,
       inputSchema: {
         ...channel,
-        text: z.string().min(1),
+        text: z.string().min(1).max(MAX_TEXT).describe("Message text, in standard markdown"),
         thread_ts: z.string().optional().describe("Reply in this thread"),
         also_send_to_channel: z.boolean().default(false).describe("For thread replies: also show in the channel"),
       },
@@ -136,8 +163,8 @@ export function buildServer(client: ClientRecord, svc: ClientService, orgName?: 
     "edit_message",
     {
       title: "Edit a message",
-      description: `Edit a message previously posted through this connector as '${client.postAsName}'. Other messages can't be edited.`,
-      inputSchema: { ...channel, ts: z.string(), text: z.string().min(1) },
+      description: `Replace the text of a message previously posted through this connector as '${client.postAsName}'. Other messages can't be edited. ${MARKDOWN} Show ${client.name} the new text first.`,
+      inputSchema: { ...channel, ts: z.string(), text: z.string().min(1).max(MAX_TEXT).describe("New message text, in standard markdown") },
       annotations: { ...WRITE, idempotentHint: true },
     },
     (a) => run(() => svc.editMessage(a)),
@@ -191,7 +218,7 @@ export function buildServer(client: ClientRecord, svc: ClientService, orgName?: 
         text_content: z.string().optional(),
         base64_content: z.string().optional(),
         title: z.string().optional(),
-        comment: z.string().optional().describe("Message shown with the file"),
+        comment: z.string().max(MAX_TEXT).optional().describe("Message shown with the file (plain text; @Full Name mentions a member)"),
         thread_ts: z.string().optional(),
       },
       annotations: WRITE,
@@ -214,7 +241,7 @@ export function buildServer(client: ClientRecord, svc: ClientService, orgName?: 
     "list_members",
     {
       title: "List channel members",
-      description: "Names, titles and bot flags of the channel's members.",
+      description: `Who's who in the channel: ${client.name} (the client you're assisting), the team with job titles, other guests, and bots/apps. Names and titles only.`,
       inputSchema: { ...channel },
       annotations: RO,
     },
@@ -298,10 +325,13 @@ export function buildServer(client: ClientRecord, svc: ClientService, orgName?: 
     "schedule_message",
     {
       title: "Schedule a message",
-      description: `Schedule a message for later (1 minute to 120 days ahead). It posts under the app's name and starts with "${client.postAsName}:". Get ${client.name}'s OK on the exact text and time first.`,
+      description:
+        `Schedule a message for later: at least 2 minutes and at most 120 days ahead. Once scheduled it can't be edited, only cancelled. ` +
+        `It posts under the app's name and starts with "${client.postAsName}:". ${MARKDOWN} ` +
+        `Mention a channel member by writing @ and their full name. Get ${client.name}'s OK on the exact text and time first.`,
       inputSchema: {
         ...channel,
-        text: z.string().min(1),
+        text: z.string().min(1).max(MAX_TEXT).describe("Message text, in standard markdown"),
         post_at: z.string().describe(`When, in ${client.timezone} unless an offset is given: e.g. 2026-12-19 09:00, or ISO 8601`),
         thread_ts: z.string().optional(),
         also_send_to_channel: z.boolean().default(false),

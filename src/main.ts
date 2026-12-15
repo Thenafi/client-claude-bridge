@@ -25,6 +25,8 @@ const handler = createHandler({
   threads: new ThreadCache(),
   media,
   orgName: process.env.ORG_NAME,
+  allowedOrigins: process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+  toolCallsPerMinute: Number(process.env.TOOL_CALLS_PER_MINUTE) || undefined,
   limits: {
     searchBudgetMs: Number(process.env.SEARCH_BUDGET_MS) || undefined,
     searchMaxCalls: Number(process.env.SEARCH_MAX_CALLS) || undefined,
