@@ -195,3 +195,20 @@ describe("review fixes for the new tools", () => {
     await expect(svc.deleteScheduledMessage({ scheduled_message_id: "Q0FRESH001" })).resolves.toContain("Cancelled");
   });
 });
+
+describe("scan rate limits", () => {
+  it("my_mentions and search return partial results when history reading is rate-limited", async () => {
+    const { svc, slack } = await makeService();
+    let n = 0;
+    slack.handlers["conversations.history"] = () =>
+      ++n % 2 === 1
+        ? { ok: true, messages: [{ ts: `${NOW - 60}.000001`, user: "USTAFF1", text: "hi <@U0PATDOE01> pool" }], response_metadata: { next_cursor: "c2" } }
+        : { ok: false, error: "ratelimited" };
+    const mentions = await svc.myMentions({});
+    expect(mentions).toContain("1 mention of Pat Doe");
+    expect(mentions).toContain("CUT OFF: Slack rate limit while reading channel history");
+    const search = await svc.searchMessages({ query: "pool" });
+    expect(search).toContain("1 match");
+    expect(search).toContain("CUT OFF");
+  });
+});

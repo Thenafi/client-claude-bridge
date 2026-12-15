@@ -320,11 +320,20 @@ export class ClientService {
         cutReasons.push("ran out of time while reading channel history");
         break;
       }
-      const r = await this.slack.call(
-        "conversations.history",
-        { channel: ch.id, oldest: parentsOldest, limit: 200, cursor },
-        { deadline },
-      );
+      let r: any;
+      try {
+        r = await this.slack.call(
+          "conversations.history",
+          { channel: ch.id, oldest: parentsOldest, limit: 200, cursor },
+          { deadline },
+        );
+      } catch (e) {
+        if (e instanceof SlackError && e.code === "ratelimited") {
+          cutReasons.push("Slack rate limit while reading channel history");
+          break;
+        }
+        throw e;
+      }
       top.push(...(r.messages as SlackMessage[]).filter((m) => !m.thread_ts || m.thread_ts === m.ts));
       cursor = r.response_metadata?.next_cursor || undefined;
       if (top.length >= this.limits.searchMaxMessages) {
